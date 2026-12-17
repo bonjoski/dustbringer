@@ -1,0 +1,13 @@
+# dustbringer (`bonjoski/dustbringer`)
+
+> Zero-CGo local Go 1.27+ CLI that targets modified defensive functions, struct methods, `http.Handler` endpoints, existing `Fuzz*` targets, and `shadesmar.graph.v1` exports, executes counterfactual mutations inside ephemeral COW sandboxes (`airlock` / `aegisbox`), emits `dustbringer-proof-v1` Proof-of-Defense receipts, delta-debug minimizes bypasses, and synthesizes `*_dustbringer_security_test.go` regression tests (Apache-2.0, 100% local).
+
+## CLI Commands
+- `dustbringer check [--repo <dir>] [--diff <ref>] [--targets-from <shadesmar.json|->] [--json]`: Discover defensive targets in modified Go code or Shadesmar graph exports, emitting a `dustbringer-proof-v1` JSON receipt (`discovery-only` in v0.1.0; `--emit-tests` and `--gauntlet` fail closed until sandboxed execution lands).
+- `dustbringer doctor [--json]`: Verify Go toolchain, git safety, sandbox availability (`airlock`, `aegisbox`, `oathgate`), and loopback `OLLAMA_HOST` pinning (`exit 10` on non-loopback).
+- `dustbringer version` | `dustbringer <subcmd> -h|--help`: Print version or subcommand usage (`exit 0`).
+
+## Docs & Config
+- [README.md](README.md): Quickstart, architecture, multi-surface targeting, and fail-closed security guarantees.
+- [docs/use-cases/01-diff-counterfactual-fuzzing.md](docs/use-cases/01-diff-counterfactual-fuzzing.md): Targeting PR diffs and piping `shadesmar export --json | dustbringer check --targets-from -`.
+- `.coppermind.yaml`: Hierarchical scope `bonjoski/dustbringer`.

@@ -1,0 +1,8 @@
+scope: bonjoski/dustbringer
+paths:
+  pkg/target: bonjoski/dustbringer/target
+  pkg/oracle: bonjoski/dustbringer/oracle
+  pkg/mutate: bonjoski/dustbringer/mutate
+  pkg/sandbox: bonjoski/dustbringer/sandbox
+  pkg/minimize: bonjoski/dustbringer/minimize
+  pkg/explain: bonjoski/dustbringer/explain
