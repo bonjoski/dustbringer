@@ -18,6 +18,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bonjoski/dustbringer/pkg/explain"
+	"github.com/bonjoski/dustbringer/pkg/minimize"
+	"github.com/bonjoski/dustbringer/pkg/mutate"
 	"github.com/bonjoski/dustbringer/pkg/oracle"
 	"github.com/bonjoski/dustbringer/pkg/sandbox"
 	"github.com/bonjoski/dustbringer/pkg/target"
@@ -220,22 +223,13 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 
 	discovered = oracle.SortTargets(discovered)
 
-	// --emit-tests requires delta-debugging minimization & explainer (UNIT-04).
-	if *emitTests {
-		return &FixForwardError{
-			Code:     "ERR_NOT_IMPLEMENTED",
-			Message:  "--emit-tests requires delta-debugging minimization and explainer (scheduled in UNIT-04)",
-			Hint:     "run 'dustbringer check --diff <ref> --json' for sandboxed counterfactual execution",
-			ExitCode: exitFailClose,
-		}
-	}
-
 	diffBaseLabel := effectiveDiff
 	if diffBaseLabel == "" && *targetsFrom != "" {
 		diffBaseLabel = "targets-from:" + *targetsFrom
 	}
 
-	runRes, err := sandbox.Run(ctx, sandbox.ExecOptions{
+	checkStart := time.Now()
+	sess, err := sandbox.OpenSession(ctx, sandbox.ExecOptions{
 		RepoDir:              absRepo,
 		DiffBase:             diffBaseLabel,
 		Targets:              discovered,
@@ -245,7 +239,69 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 	if err != nil {
 		return mapTargetErr(err)
 	}
+	defer func() {
+		_ = sess.Close()
+	}()
+
+	runRes, err := sess.Run(ctx)
+	if err != nil {
+		return mapTargetErr(err)
+	}
 	receipt := runRes.Receipt
+
+	if len(receipt.Counterexamples) > 0 {
+		minCtx := ctx
+		var minCancel context.CancelFunc
+		if gauntletBudget > 0 {
+			minCtx, minCancel = context.WithDeadline(ctx, checkStart.Add(gauntletBudget))
+		}
+		probeOutcomes := make([]minimize.ProbeOutcome, len(runRes.Outcomes))
+		for i, o := range runRes.Outcomes {
+			probeOutcomes[i] = minimize.ProbeOutcome{
+				Target:      o.Target,
+				Mutation:    o.Mutation,
+				Observation: o.Observation,
+				Verdict:     o.Verdict,
+			}
+		}
+		prober := minimize.ProberFunc(func(c context.Context, tg oracle.TargetFunc, muts []mutate.Mutation, disableRace bool) ([]minimize.ProbeOutcome, error) {
+			outs, perr := sess.Probe(c, tg, muts, disableRace)
+			if perr != nil {
+				return nil, perr
+			}
+			res := make([]minimize.ProbeOutcome, len(outs))
+			for i, o := range outs {
+				res[i] = minimize.ProbeOutcome{
+					Target:      o.Target,
+					Mutation:    o.Mutation,
+					Observation: o.Observation,
+					Verdict:     o.Verdict,
+				}
+			}
+			return res, nil
+		})
+		minimized, merr := minimize.MinimizeOutcomes(minCtx, probeOutcomes, prober, minimize.Options{})
+		if minCancel != nil {
+			minCancel()
+		}
+		if merr != nil {
+			return mapTargetErr(merr)
+		}
+		enriched := explain.EnrichCounterexamples(minimized)
+		receipt.Counterexamples = enriched
+		receipt.BypassesFound = len(enriched)
+	}
+
+	if *emitTests && len(receipt.Counterexamples) > 0 {
+		emitRes, eerr := explain.EmitSecurityTests(absRepo, receipt.Counterexamples)
+		if eerr != nil {
+			return mapTargetErr(eerr)
+		}
+		receipt.EmittedTests = emitRes.EmittedFiles
+		receipt.SkippedEmits = emitRes.Skipped
+	}
+
+	receipt.DurationMS = time.Since(checkStart).Milliseconds()
 
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
@@ -349,12 +405,25 @@ func mapTargetErr(err error) error {
 			Hint:     "install bonjoski/tap/airlock or bonjoski/tap/aegisbox, or pass --unsafe-no-sandbox on trusted local repos",
 			ExitCode: exitSandboxUnavailable,
 		}
-	case errors.Is(err, sandbox.ErrSymlinkRefused):
+	case errors.Is(err, sandbox.ErrSymlinkRefused), errors.Is(err, explain.ErrSymlinkRefused):
 		return &FixForwardError{
 			Code:     "ERR_SYMLINK_REFUSED",
 			Message:  err.Error(),
 			Hint:     "remove unsafe symlinks from repository or state directory",
 			ExitCode: exitSandboxUnavailable,
+		}
+	case errors.Is(err, explain.ErrHumanTestConflict):
+		return &FixForwardError{
+			Code:     "ERR_HUMAN_TEST_CONFLICT",
+			Message:  err.Error(),
+			Hint:     "remove or rename the existing test file, or avoid overwriting human-authored tests",
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, explain.ErrInvalidEmitPath):
+		return &FixForwardError{
+			Code:     "ERR_INVALID_EMIT_PATH",
+			Message:  err.Error(),
+			ExitCode: exitFailClose,
 		}
 	case errors.Is(err, sandbox.ErrHarnessIncomplete):
 		return &FixForwardError{
@@ -417,7 +486,13 @@ func printCheckText(w io.Writer, r oracle.ProofReceipt) {
 		fmt.Fprintf(w, "  - [%s/%s] %s (%s:%d)\n", t.Surface, t.Archetype, qual, t.File, t.StartLine)
 	}
 	for _, cx := range r.Counterexamples {
-		fmt.Fprintf(w, "  ! [%s] %s: %s (input=%s)\n", cx.FailureClass, cx.Target.FuncName, cx.RuntimeWhy, cx.InputExpr)
+		fmt.Fprintf(w, "  ! [%s] %s: %s (input=%s, ddmin_steps=%d)\n", cx.FailureClass, cx.Target.FuncName, cx.RuntimeWhy, cx.InputExpr, cx.MinimizedSteps)
+	}
+	for _, f := range r.EmittedTests {
+		fmt.Fprintf(w, "  + emitted regression test: %s\n", f)
+	}
+	for _, s := range r.SkippedEmits {
+		fmt.Fprintf(w, "  ~ skipped test emit: %s\n", s)
 	}
 }
 

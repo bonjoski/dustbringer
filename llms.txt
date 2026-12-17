@@ -3,7 +3,7 @@
 > Zero-CGo local Go 1.27+ CLI that targets modified defensive functions, struct methods, `http.Handler` endpoints, existing `Fuzz*` targets, and `shadesmar.graph.v1` exports, executes counterfactual mutations inside ephemeral COW sandboxes (`airlock` / `aegisbox`), emits `dustbringer-proof-v1` Proof-of-Defense receipts, delta-debug minimizes bypasses, and synthesizes `*_dustbringer_security_test.go` regression tests (Apache-2.0, 100% local).
 
 ## CLI Commands
-- `dustbringer check [--repo <dir>] [--diff <ref>] [--targets-from <shadesmar.json|->] [--json]`: Discover defensive targets in modified Go code or Shadesmar graph exports, emitting a `dustbringer-proof-v1` JSON receipt (`discovery-only` in v0.1.0; `--emit-tests` and `--gauntlet` fail closed until sandboxed execution lands).
+- `dustbringer check [--repo <dir>] [--diff <ref>] [--targets-from <shadesmar.json|->] [--emit-tests] [--gauntlet <dur>] [--json] [--unsafe-no-sandbox]`: Discover defensive targets in modified Go code or Shadesmar graph exports, execute counterfactual mutations inside COW sandboxes (`airlock` / `aegisbox`), delta-debug minimize counterexamples (`ddmin`), explain runtime quirks, emit a `dustbringer-proof-v1` Proof-of-Defense receipt, and optionally write `*_dustbringer_security_test.go` via `os.OpenRoot`.
 - `dustbringer doctor [--json]`: Verify Go toolchain, git safety, sandbox availability (`airlock`, `aegisbox`, `oathgate`), and loopback `OLLAMA_HOST` pinning (`exit 10` on non-loopback).
 - `dustbringer version` | `dustbringer <subcmd> -h|--help`: Print version or subcommand usage (`exit 0`).
 

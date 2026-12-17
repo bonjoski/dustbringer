@@ -735,3 +735,100 @@ exec /bin/sh -c "$last"
 		t.Fatalf("expired TotalBudget fabricated false bypasses: %+v", res2.Receipt.Counterexamples)
 	}
 }
+
+func TestSession_RunAndProbeReusesWorkspaceAndCleansFuzzSeeds(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/sess\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "guard.go"), []byte(`package sess
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+)
+func Clean(p string) (string, error) {
+	c := filepath.Clean(p)
+	if strings.Contains(c, "..") {
+		return "", errors.New("bad")
+	}
+	return c, nil
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "guard_test.go"), []byte(`package sess
+import (
+	"strings"
+	"testing"
+)
+func FuzzClean(f *testing.F) {
+	f.Fuzz(func(t *testing.T, s string) {
+		if strings.Contains(s, "EVIL") {
+			t.Fatalf("found EVIL")
+		}
+	})
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	targets, err := target.ScanRepoTargets(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := sandbox.OpenSession(t.Context(), sandbox.ExecOptions{
+		RepoDir:              repoDir,
+		Targets:              targets,
+		AllowUnsafeNoSandbox: true,
+		DisableOathgate:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	res, err := sess.Run(t.Context())
+	if err != nil {
+		t.Fatalf("sess.Run: %v", err)
+	}
+	if res.Receipt.BypassesFound == 0 {
+		t.Fatalf("expected bypasses from initial run")
+	}
+
+	var funcTarget, fuzzTarget oracle.TargetFunc
+	for _, tg := range targets {
+		if tg.Surface == oracle.SurfaceGoFuzz {
+			fuzzTarget = tg
+		} else {
+			funcTarget = tg
+		}
+	}
+
+	// Probe funcTarget with a single clean vs bypassing mutation.
+	funcOuts, err := sess.Probe(t.Context(), funcTarget, []mutate.Mutation{
+		{ID: "m1", Archetype: oracle.ArchetypePathSanitizer, Class: mutate.ClassPathURLEncoded, RawBytes: []byte("%2e%2e"), InputExpr: `"%2e%2e"`},
+		{ID: "m2", Archetype: oracle.ArchetypePathSanitizer, Class: mutate.ClassPathURLEncoded, RawBytes: []byte("safe.txt"), InputExpr: `"safe.txt"`},
+	}, true)
+	if err != nil {
+		t.Fatalf("sess.Probe funcTarget: %v", err)
+	}
+	if len(funcOuts) != 2 || !funcOuts[0].Verdict.Broken || funcOuts[1].Verdict.Broken {
+		t.Fatalf("unexpected funcOuts: %+v", funcOuts)
+	}
+
+	// Probe fuzzTarget twice: first failing ("EVIL"), then clean ("safe"), verifying prior failing seed was cleared.
+	fuzzFail, err := sess.Probe(t.Context(), fuzzTarget, []mutate.Mutation{
+		{ID: "f1", Class: "custom", RawBytes: []byte("xxEVILyy"), InputExpr: `"xxEVILyy"`},
+	}, true)
+	if err != nil || len(fuzzFail) != 1 || !fuzzFail[0].Verdict.Broken {
+		t.Fatalf("expected FuzzClean probe to fail on EVIL: err=%v outs=%+v", err, fuzzFail)
+	}
+	fuzzPass, err := sess.Probe(t.Context(), fuzzTarget, []mutate.Mutation{
+		{ID: "f2", Class: "custom", RawBytes: []byte("benign"), InputExpr: `"benign"`},
+	}, true)
+	if err != nil || len(fuzzPass) != 1 || fuzzPass[0].Verdict.Broken {
+		t.Fatalf("expected FuzzClean probe to pass after clearing prior seed: err=%v outs=%+v", err, fuzzPass)
+	}
+}

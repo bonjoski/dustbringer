@@ -72,6 +72,8 @@ func (v Verdict) ToCounterexample(obs Observation, minimizedSteps int) Counterex
 		InputExpr:      obs.InputExpr,
 		RawBytes:       raw,
 		FailureClass:   v.FailureClass,
+		PayloadClass:   obs.PayloadClass,
+		RuleID:         v.RuleID,
 		RuntimeWhy:     v.RuntimeWhy,
 		MinimizedSteps: minimizedSteps,
 	}
@@ -768,4 +770,108 @@ func truncateText(s string, maxBytes int) string {
 		cut = size
 	}
 	return s[:cut] + "..."
+}
+
+// IsAdversarialCandidate reports whether candidate bytes still encode an adversarial input
+// for the target archetype/failure so delta-debugging never shrinks a bypass into a benign value.
+func IsAdversarialCandidate(t TargetFunc, failureClass, payloadClass, ruleID string, raw []byte) bool {
+	switch failureClass {
+	case FailurePanic, FailureHang, FailureOOM, FailureReDoS, FailureHTTP500:
+		return true
+	}
+	if ruleID == "oracle.http.stack_trace_leak" {
+		return true
+	}
+	if t.Surface == SurfaceGoFuzz {
+		return true
+	}
+	s := string(raw)
+	if t.Surface == SurfaceHTTPHandler || t.Archetype == ArchetypeHTTPEndpoint {
+		if payloadClass == "http_path_traversal" {
+			_, unsafe := IsUnsafePath(s)
+			return unsafe || strings.Contains(s, "..;")
+		}
+		return true
+	}
+	switch t.Archetype {
+	case ArchetypePathSanitizer:
+		_, unsafe := IsUnsafePath(s)
+		return unsafe || strings.Contains(s, "..;")
+	case ArchetypeSSRFValidator:
+		return IsAdversarialSSRF(s)
+	case ArchetypeAuthRegex:
+		return IsAdversarialAuth(payloadClass, s)
+	default:
+		return true
+	}
+}
+
+// IsAdversarialSSRF reports whether raw still represents a loopback, private/metadata IP,
+// alt-base IP, disallowed scheme, CRLF, or userinfo authority confusion probe.
+func IsAdversarialSSRF(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if strings.ContainsAny(raw, "\r\n") || strings.ContainsRune(raw, '@') {
+		return true
+	}
+	lower := strings.ToLower(raw)
+	markers := []string{
+		"127.", "0.0.0.0", "::1", "0:0:0:0:0:0:0:1", "localhost", "::ffff:", "7f00", "0177.", "0x7f", "2130706433",
+		"169.254.", "fe80:", "fd00:", "10.", "192.168.", "100.64.", "file://", "gopher://",
+	}
+	for _, m := range markers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	// Check RFC1918 172.16.0.0/12.
+	for octet := 16; octet <= 31; octet++ {
+		if strings.Contains(lower, fmt.Sprintf("172.%d.", octet)) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsAdversarialAuth reports whether raw preserves the adversarial property for an auth/allowlist check.
+func IsAdversarialAuth(payloadClass, raw string) bool {
+	switch payloadClass {
+	case "auth_empty_whitespace":
+		trimmed := strings.TrimFunc(raw, func(r rune) bool {
+			return unicode.IsSpace(r) || r == '\x00'
+		})
+		return trimmed == "" || strings.EqualFold(trimmed, "bearer")
+	case "auth_nfkc_homoglyph":
+		for _, r := range raw {
+			if r > 0x7f {
+				return true
+			}
+		}
+		return false
+	case "auth_case_delimiter":
+		if strings.ContainsAny(raw, "\x00\r\n") {
+			return true
+		}
+		for _, r := range raw {
+			if r >= 'A' && r <= 'Z' {
+				return true
+			}
+		}
+		return false
+	case "auth_token_confusion":
+		lower := strings.ToLower(raw)
+		return raw == "*" || strings.Contains(lower, "evil") || strings.Contains(lower, "admin") ||
+			strings.Contains(raw, "eyJ") || strings.ContainsRune(raw, '=')
+	default:
+		if raw == "" || raw == "*" || strings.ContainsAny(raw, "\x00\r\n") {
+			return true
+		}
+		for _, r := range raw {
+			if r > 0x7f {
+				return true
+			}
+		}
+		return strings.Contains(strings.ToLower(raw), "admin")
+	}
 }

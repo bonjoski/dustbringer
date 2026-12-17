@@ -512,3 +512,32 @@ func FuzzIsUnsafePath(f *testing.F) {
 		_, _ = oracle.IsUnsafePath(raw)
 	})
 }
+
+func TestIsAdversarialCandidate_PreventsBenignShrinkage(t *testing.T) {
+	pathTarget := oracle.TargetFunc{FuncName: "Clean", Surface: oracle.SurfaceFunction, Archetype: oracle.ArchetypePathSanitizer}
+	if !oracle.IsAdversarialCandidate(pathTarget, oracle.FailureBypass, "path_url_encoded", "oracle.path.accepted_traversal", []byte("%2e%2e")) {
+		t.Fatalf("expected %%2e%%2e to remain adversarial")
+	}
+	if oracle.IsAdversarialCandidate(pathTarget, oracle.FailureBypass, "path_url_encoded", "oracle.path.accepted_traversal", []byte("safe")) {
+		t.Fatalf("benign path unexpectedly marked adversarial")
+	}
+
+	ssrfTarget := oracle.TargetFunc{FuncName: "CheckURL", Surface: oracle.SurfaceFunction, Archetype: oracle.ArchetypeSSRFValidator}
+	if !oracle.IsAdversarialCandidate(ssrfTarget, oracle.FailureBypass, "ssrf_ipv4_mapped_v6", "", []byte("::ffff:127.0.0.1")) {
+		t.Fatalf("expected ::ffff:127.0.0.1 to remain adversarial")
+	}
+	if oracle.IsAdversarialCandidate(ssrfTarget, oracle.FailureBypass, "ssrf_userinfo_confusion", "", []byte("http://allowed.example")) {
+		t.Fatalf("benign allowed.example unexpectedly marked adversarial")
+	}
+
+	authTarget := oracle.TargetFunc{FuncName: "Allow", Surface: oracle.SurfaceFunction, Archetype: oracle.ArchetypeAuthRegex}
+	if !oracle.IsAdversarialCandidate(authTarget, oracle.FailureBypass, "auth_case_delimiter", "", []byte("\nadmin")) {
+		t.Fatalf("expected newline delimiter to remain adversarial")
+	}
+	if oracle.IsAdversarialCandidate(authTarget, oracle.FailureBypass, "auth_case_delimiter", "", []byte("allowed")) {
+		t.Fatalf("benign lowercase token unexpectedly marked adversarial")
+	}
+	if !oracle.IsAdversarialCandidate(authTarget, oracle.FailurePanic, "auth_token_confusion", "", []byte("")) {
+		t.Fatalf("panic failure should allow shrinking down to empty input")
+	}
+}

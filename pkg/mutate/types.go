@@ -128,6 +128,9 @@ func FormatHTTPExpr(spec HTTPRequestSpec) string {
 	b.WriteString(base)
 	b.WriteString("; ")
 	for _, k := range keys {
+		if strings.EqualFold(k, "Host") {
+			fmt.Fprintf(&b, "req.Host = %s; ", strconv.Quote(spec.Headers[k]))
+		}
 		fmt.Fprintf(&b, "req.Header.Set(%s, %s); ", strconv.Quote(k), strconv.Quote(spec.Headers[k]))
 	}
 	b.WriteString("return req }()")

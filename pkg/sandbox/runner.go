@@ -11,9 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -55,213 +53,14 @@ type goTestJSONEvent struct {
 // and Fuzz* seed files, executes counterfactual mutations inside Tier 1 airlock or
 // Tier 2 aegisbox (under a 2-slot flock semaphore), and evaluates observations.
 func Run(ctx context.Context, opts ExecOptions) (*RunResult, error) {
-	start := time.Now()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if opts.TotalBudget > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, opts.TotalBudget)
-		defer cancel()
-	}
-
-	if opts.PerCallTimeout <= 0 {
-		opts.PerCallTimeout = DefaultPerCallTimeout
-	}
-	if opts.TargetTimeout <= 0 {
-		opts.TargetTimeout = DefaultTargetTimeout
-	}
-
-	if len(opts.Targets) == 0 {
-		return &RunResult{
-			Receipt: oracle.ProofReceipt{
-				SchemaVersion:  oracle.SchemaVersion,
-				DiffBase:       opts.DiffBase,
-				TargetsTested:  0,
-				PayloadsRun:    0,
-				PayloadClasses: []string{},
-				BypassesFound:  0,
-				DurationMS:     time.Since(start).Milliseconds(),
-				SandboxTier:    "none",
-				Targets:        []oracle.TargetFunc{},
-			},
-			RiskByPackage: map[string]PackageRisk{},
-			CloneBackend:  "none",
-			SandboxTier:   "none",
-		}, nil
-	}
-
-	goBin, err := resolveBinary(opts.GoBin, "go")
-	if err != nil {
-		return nil, &SandboxError{
-			Code:     "ERR_GO_UNAVAILABLE",
-			Message:  "go toolchain binary not found on PATH",
-			Hint:     "install Go 1.27+ or ensure 'go' is on PATH",
-			ExitCode: 126,
-			Cause:    ErrSandboxUnavailable,
-		}
-	}
-
-	sortedTargets := oracle.SortTargets(opts.Targets)
-	byPkg := make(map[string][]oracle.TargetFunc)
-	var pkgOrder []string
-	for _, t := range sortedTargets {
-		pkgDir := t.PackageDir
-		if pkgDir == "" {
-			pkgDir = "."
-		}
-		if _, exists := byPkg[pkgDir]; !exists {
-			pkgOrder = append(pkgOrder, pkgDir)
-		}
-		byPkg[pkgDir] = append(byPkg[pkgDir], t)
-	}
-	slices.Sort(pkgOrder)
-
-	ws, err := CloneWorkspace(ctx, opts.RepoDir, CloneOptions{
-		OathgateBin:     opts.OathgateBin,
-		DisableOathgate: opts.DisableOathgate,
-	})
+	sess, err := OpenSession(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		_ = ws.Close()
+		_ = sess.Close()
 	}()
-
-	wsRoot, err := os.OpenRoot(ws.RootDir)
-	if err != nil {
-		return nil, fmt.Errorf("open COW workspace root: %w", err)
-	}
-	defer wsRoot.Close()
-
-	result := &RunResult{
-		RiskByPackage: make(map[string]PackageRisk, len(pkgOrder)),
-		CloneBackend:  ws.Backend,
-	}
-
-	classSet := make(map[string]struct{})
-	var counterexamples []oracle.Counterexample
-	highestTier := ""
-
-	for _, pkgDir := range pkgOrder {
-		if ctx.Err() != nil {
-			break
-		}
-		inspected, err := inspectPackage(wsRoot, pkgDir)
-		if err != nil {
-			return nil, err
-		}
-		result.RiskByPackage[pkgDir] = inspected.risk
-
-		tier, binPath, err := selectPackageTier(inspected.risk, opts)
-		if err != nil {
-			return nil, err
-		}
-		highestTier = mergeHighestTier(highestTier, tier)
-
-		var harnessPlans []TargetPlan
-		var fuzzPlans []TargetPlan
-
-		for _, t := range byPkg[pkgDir] {
-			muts := resolveTargetMutations(t, opts.CustomMutations)
-			if len(muts) == 0 {
-				continue
-			}
-			for _, m := range muts {
-				if m.Class != "" {
-					classSet[m.Class] = struct{}{}
-				}
-			}
-			plan := TargetPlan{Target: t, Mutations: muts}
-			if t.Surface == oracle.SurfaceGoFuzz {
-				fuzzPlans = append(fuzzPlans, plan)
-			} else {
-				harnessPlans = append(harnessPlans, plan)
-			}
-		}
-
-		pkgWorkDir := ws.RootDir
-		if pkgDir != "." && pkgDir != "" {
-			pkgWorkDir = filepath.Join(ws.RootDir, filepath.FromSlash(pkgDir))
-		}
-
-		if len(harnessPlans) > 0 {
-			pkgName := inspected.risk.PackageName
-			if pkgName == "" {
-				pkgName = harnessPlans[0].Target.PackageName
-			}
-			outcomes, skipped, err := runHarnessPackage(ctx, wsRoot, ws.RootDir, pkgDir, pkgWorkDir, pkgName, inspected, harnessPlans, tier, binPath, goBin, opts)
-			result.SkippedTargets = append(result.SkippedTargets, skipped...)
-			if err != nil {
-				if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-					break
-				}
-				return nil, err
-			}
-			for _, out := range outcomes {
-				result.Outcomes = append(result.Outcomes, out)
-				if out.Verdict.Broken {
-					counterexamples = append(counterexamples, out.Verdict.ToCounterexample(out.Observation, 0))
-				}
-			}
-		}
-
-		for _, fp := range fuzzPlans {
-			if ctx.Err() != nil {
-				break
-			}
-			outcomes, err := runGoFuzzTarget(ctx, wsRoot, ws.RootDir, pkgDir, pkgWorkDir, inspected, fp, tier, binPath, goBin, opts)
-			if err != nil {
-				if errors.Is(err, ErrFuzzTargetInvalid) {
-					result.SkippedTargets = append(result.SkippedTargets, fmt.Sprintf("%s: %v", fp.Target.FuncName, err))
-					continue
-				}
-				if ctx.Err() != nil && errors.Is(err, context.DeadlineExceeded) {
-					break
-				}
-				return nil, err
-			}
-			for _, out := range outcomes {
-				result.Outcomes = append(result.Outcomes, out)
-				if out.Verdict.Broken {
-					counterexamples = append(counterexamples, out.Verdict.ToCounterexample(out.Observation, 0))
-				}
-			}
-		}
-	}
-
-	if ctx.Err() != nil && len(result.Outcomes) == 0 && len(result.SkippedTargets) == 0 {
-		return nil, ctx.Err()
-	}
-
-	if highestTier == "" {
-		highestTier = "none"
-	}
-	payloadClasses := make([]string, 0, len(classSet))
-	for c := range classSet {
-		payloadClasses = append(payloadClasses, c)
-	}
-	slices.Sort(payloadClasses)
-
-	targetsTested := len(sortedTargets) - len(result.SkippedTargets)
-	if targetsTested < 0 {
-		targetsTested = 0
-	}
-
-	result.SandboxTier = highestTier
-	result.Receipt = oracle.ProofReceipt{
-		SchemaVersion:   oracle.SchemaVersion,
-		DiffBase:        opts.DiffBase,
-		TargetsTested:   targetsTested,
-		PayloadsRun:     len(result.Outcomes),
-		PayloadClasses:  payloadClasses,
-		BypassesFound:   len(counterexamples),
-		DurationMS:      time.Since(start).Milliseconds(),
-		SandboxTier:     highestTier,
-		Targets:         sortedTargets,
-		Counterexamples: counterexamples,
-	}
-	return result, nil
+	return sess.Run(ctx)
 }
 
 func resolveTargetMutations(t oracle.TargetFunc, custom map[string][]mutate.Mutation) []mutate.Mutation {

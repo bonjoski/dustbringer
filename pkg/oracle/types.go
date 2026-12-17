@@ -51,6 +51,8 @@ type ProofReceipt struct {
 	BypassesFound   int              `json:"bypasses_found"`
 	DurationMS      int64            `json:"duration_ms"`
 	SandboxTier     string           `json:"sandbox_tier"`
+	EmittedTests    []string         `json:"emitted_tests,omitempty"`
+	SkippedEmits    []string         `json:"skipped_emits,omitempty"`
 	Targets         []TargetFunc     `json:"targets,omitempty"`
 	Counterexamples []Counterexample `json:"counterexamples,omitempty"`
 }
@@ -61,6 +63,8 @@ type Counterexample struct {
 	InputExpr      string     `json:"input_expr"`
 	RawBytes       []byte     `json:"raw_bytes"`
 	FailureClass   string     `json:"failure_class"`
+	PayloadClass   string     `json:"payload_class,omitempty"`
+	RuleID         string     `json:"rule_id,omitempty"`
 	RuntimeWhy     string     `json:"runtime_why"`
 	MinimizedSteps int        `json:"minimized_steps"`
 }
