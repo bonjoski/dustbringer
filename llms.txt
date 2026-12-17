@@ -1,13 +1,17 @@
 # dustbringer (`bonjoski/dustbringer`)
 
-> Zero-CGo local Go 1.27+ CLI that targets modified defensive functions, struct methods, `http.Handler` endpoints, existing `Fuzz*` targets, and `shadesmar.graph.v1` exports, executes counterfactual mutations inside ephemeral COW sandboxes (`airlock` / `aegisbox`), emits `dustbringer-proof-v1` Proof-of-Defense receipts, delta-debug minimizes bypasses, and synthesizes `*_dustbringer_security_test.go` regression tests (Apache-2.0, 100% local).
+> Zero-CGo local Go 1.27+ CLI that targets modified defensive functions, struct methods, `http.Handler` endpoints, existing `Fuzz*` targets, and `shadesmar.graph.v1` exports, executes counterfactual mutations inside ephemeral COW sandboxes (`airlock` / `aegisbox`), emits `dustbringer-proof-v1` Proof-of-Defense receipts, delta-debug minimizes bypasses, synthesizes `*_dustbringer_security_test.go` regression tests, and optionally runs loopback Ollama or zero-key MCP branch mutation and `coppermind` memory emission (Apache-2.0, 100% local).
 
 ## CLI Commands
-- `dustbringer check [--repo <dir>] [--diff <ref>] [--targets-from <shadesmar.json|->] [--emit-tests] [--gauntlet <dur>] [--json] [--unsafe-no-sandbox]`: Discover defensive targets in modified Go code or Shadesmar graph exports, execute counterfactual mutations inside COW sandboxes (`airlock` / `aegisbox`), delta-debug minimize counterexamples (`ddmin`), explain runtime quirks, emit a `dustbringer-proof-v1` Proof-of-Defense receipt, and optionally write `*_dustbringer_security_test.go` via `os.OpenRoot`.
-- `dustbringer doctor [--json]`: Verify Go toolchain, git safety, sandbox availability (`airlock`, `aegisbox`, `oathgate`), and loopback `OLLAMA_HOST` pinning (`exit 10` on non-loopback).
+- `dustbringer check [--repo <dir>] [--diff <ref>] [--targets-from <shadesmar.json|->] [--emit-tests] [--gauntlet <dur>] [--llm] [--ollama-url <loopback>] [--llm-model <name>] [--llm-prepare] [--llm-submit <file|->] [--llm-token <tok>] [--state-dir <dir>] [--emit-coppermind] [--coppermind-project <name>] [--coppermind-scope <scope>] [--json] [--unsafe-no-sandbox]`: Discover defensive targets in modified Go code or Shadesmar graph exports, execute counterfactual mutations inside COW sandboxes (`airlock` / `aegisbox`), delta-debug minimize counterexamples (`ddmin`), explain runtime quirks, emit a `dustbringer-proof-v1` Proof-of-Defense receipt, and optionally write `*_dustbringer_security_test.go` or `coppermind` memories.
+- `dustbringer doctor [--json]`: Verify Go toolchain, git safety, sandbox availability (`airlock`, `aegisbox`, `oathgate`), `coppermind`, and loopback `OLLAMA_HOST` pinning (`exit 10` on non-loopback).
+- `dustbringer mcp [--repo <dir>] [--state-dir <dir>] [--unsafe-no-sandbox]`: Run zero-API-key STDIO MCP server exposing `dustbringer_mutate_prepare` and `dustbringer_mutate_submit`.
 - `dustbringer version` | `dustbringer <subcmd> -h|--help`: Print version or subcommand usage (`exit 0`).
 
 ## Docs & Config
 - [README.md](README.md): Quickstart, architecture, multi-surface targeting, and fail-closed security guarantees.
+- [AGENTS.md](AGENTS.md): Architectural invariants, CLI reference, and build/test commands.
 - [docs/use-cases/01-diff-counterfactual-fuzzing.md](docs/use-cases/01-diff-counterfactual-fuzzing.md): Targeting PR diffs and piping `shadesmar export --json | dustbringer check --targets-from -`.
+- [docs/use-cases/02-emit-security-regression-tests.md](docs/use-cases/02-emit-security-regression-tests.md): Delta-debug minimization, quirk diagnosis, and safe `*_dustbringer_security_test.go` emission (`--emit-tests`).
+- [docs/use-cases/03-gate2-profile-c-gauntlet.md](docs/use-cases/03-gate2-profile-c-gauntlet.md): Time-bounded `--gauntlet 60s --json` Proof-of-Defense receipts, loopback `--llm` / zero-key `mcp`, and `--emit-coppermind`.
 - `.coppermind.yaml`: Hierarchical scope `bonjoski/dustbringer`.

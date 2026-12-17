@@ -13,8 +13,9 @@
 
 ## CLI Commands (`UB-CLI-v2`)
 
-- `check`: Scan modified Go validators, struct methods, `http.Handler` endpoints, and `Fuzz*` targets (`--repo`, `--diff`, `--targets-from`, `--emit-tests`, `--gauntlet`, `--json`, `--unsafe-no-sandbox`).
-- `doctor`: Verify `go`, `git`, `airlock`, `aegisbox`, `oathgate`, and loopback `OLLAMA_HOST` pinning (`--json`).
+- `check`: Scan modified Go validators, struct methods, `http.Handler` endpoints, and `Fuzz*` targets (`--repo`, `--diff`, `--targets-from`, `--emit-tests`, `--gauntlet`, `--llm`, `--ollama-url`, `--llm-model`, `--llm-prepare`, `--llm-submit`, `--llm-token`, `--state-dir`, `--emit-coppermind`, `--coppermind-project`, `--coppermind-scope`, `--json`, `--unsafe-no-sandbox`).
+- `doctor`: Verify `go`, `git`, `airlock`, `aegisbox`, `oathgate`, `coppermind`, and loopback `OLLAMA_HOST` pinning (`--json`).
+- `mcp`: Run zero-API-key STDIO MCP server (`dustbringer_mutate_prepare`, `dustbringer_mutate_submit`).
 - `version`: Print `dustbringer` semantic version.
 
 ## Commands

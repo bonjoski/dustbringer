@@ -21,9 +21,13 @@
 flowchart TD
     Diff["git diff --no-ext-diff &lt;base&gt;<br/>(Hardened Git, fsmonitor=false)"] --> Targeter["pkg/target: Multi-Surface AST Targeter<br/>(Functions • Methods • http.Handler • Fuzz*)"]
     Shadesmar["shadesmar export --json<br/>(--targets-from -)"] --> Targeter
-    Targeter --> Mutate["pkg/mutate: Deterministic Attack Grammar<br/>(Path/NFKC, SSRF IP, ReDoS, HPP, Parser)"]
-    Mutate --> Sandbox["pkg/sandbox: Ephemeral COW + airlock / aegisbox<br/>(_dustbringer_harness_test.go + httptest)"]
-    Sandbox --> Receipt["pkg/oracle: dustbringer-proof-v1 Receipt<br/>+ Delta-Debug Minimization & *_dustbringer_security_test.go"]
+    Targeter --> Grammar["pkg/mutate: Deterministic Attack Grammar<br/>(Path/NFKC, SSRF IP, ReDoS, HPP, Parser)"]
+    Targeter -.->|"--llm / --llm-prepare / mcp"| LLM["pkg/mutate: Loopback Ollama or Zero-Key MCP<br/>(&lt;untrusted_artifact&gt; AST Branch Mutator)"]
+    Grammar --> Sandbox["pkg/sandbox: Ephemeral COW + airlock / aegisbox<br/>(zz_dustbringer_harness_test.go + httptest)"]
+    LLM --> Sandbox
+    Sandbox -->|0 Bypasses| Receipt["pkg/oracle: dustbringer-proof-v1 Receipt<br/>(Targets × Payload Classes Verified)"]
+    Sandbox -->|Bypass / Panic / ReDoS| Minimize["pkg/minimize + pkg/explain<br/>(ddmin Shrinker, Runtime Quirk & *_dustbringer_security_test.go)"]
+    Receipt -.->|--emit-coppermind| Coppermind["coppermind remember<br/>(dead_end / guardrail)"]
 ```
 
 ### Multi-Surface Targeter & Defensive Archetypes
@@ -31,7 +35,7 @@ flowchart TD
 | Surface / Archetype | Target Signature Heuristics |
 | :--- | :--- |
 | **`function` / `method`** | Standalone functions and receiver methods accepting `string`, `[]byte`, `[]rune`, `io.Reader`, `*url.URL`, `url.URL`, `netip.Addr`, `netip.Prefix`, or `net.IP` across `path_sanitizer`, `ssrf_validator`, `auth_regex`, and `parser` archetypes. |
-| **`http_handler` (`http_endpoint`)** | Functions or methods accepting `(http.ResponseWriter, *http.Request)` for `httptest.NewRecorder()` endpoint fuzzing. |
+| **`http_handler` (`http_endpoint`)** | Functions or methods accepting `(http.ResponseWriter, *http.Request)` for `httptest.NewRecorder()` endpoint fuzzing (auth-strip, HPP, host/header injection, path traversal, duplicate JSON keys, oversized body, XSS echo, stack trace leak). |
 | **`go_fuzz`** | Existing `func Fuzz*(f *testing.F)` targets in modified packages for curated adversarial seed injection. |
 
 ## Install
@@ -46,19 +50,32 @@ go install github.com/bonjoski/dustbringer/cmd/dustbringer@latest
 
 ## 💡 Core Use Cases & Recipes
 
-See **[01 — Diff Counterfactual Fuzzing & Shadesmar Target Import](docs/use-cases/01-diff-counterfactual-fuzzing.md)** for full details.
+| Guide | Focus |
+| :--- | :--- |
+| **[01 — Diff Counterfactual Fuzzing & Shadesmar Import](docs/use-cases/01-diff-counterfactual-fuzzing.md)** | Fuzz modified validators, `http.Handler` routes, and `Fuzz*` targets from `git diff` or `shadesmar export --json`. |
+| **[02 — Emit Minimized Security Regression Tests](docs/use-cases/02-emit-security-regression-tests.md)** | Delta-debug shrink bypasses (`ddmin`), explain Go/OS/HTTP runtime quirks, and write `*_dustbringer_security_test.go`. |
+| **[03 — Gate 2 Profile C Security Gauntlet](docs/use-cases/03-gate2-profile-c-gauntlet.md)** | Time-bounded `--gauntlet 60s --json` Proof-of-Defense receipts, loopback `--llm` / zero-key `mcp`, and `--emit-coppermind`. |
 
 1. **Verify local toolchain, sandbox availability, and loopback safety:**
    ```bash
    dustbringer doctor --json
    ```
-2. **Inspect targetable defensive surfaces in a git diff:**
+2. **Fuzz defensive surfaces in a git diff and emit regression tests:**
    ```bash
-   dustbringer check --diff main --json
+   dustbringer check --repo . --diff main --emit-tests --json
    ```
 3. **Import architectural targets directly from Shadesmar:**
    ```bash
-   shadesmar export --repo . --json | dustbringer check --targets-from - --json
+   shadesmar export --repo . --json | dustbringer check --repo . --targets-from - --json
+   ```
+4. **Run a 60s Gate 2 Profile C gauntlet with Proof-of-Defense receipt & Coppermind memory emission:**
+   ```bash
+   dustbringer check --repo . --diff main --gauntlet 60s --emit-coppermind --json
+   ```
+5. **Enable optional local loopback branch-guided mutation (`127.0.0.1` / `::1` only):**
+   ```bash
+   dustbringer check --repo . --diff main --llm --llm-model gemma4 --json
+   # Or zero-API-key host evaluation via --llm-prepare / --llm-submit or STDIO `dustbringer mcp`
    ```
 
 ## Security & Operational Guarantees
@@ -66,10 +83,11 @@ See **[01 — Diff Counterfactual Fuzzing & Shadesmar Target Import](docs/use-ca
 | Guarantee | Mechanism |
 | :--- | :--- |
 | **Hop Tax** | **`0.00ms` daily hot-path overhead.** Runs strictly on-demand during PR review, pre-commit checks, or security gauntlets. |
-| **Confinement (`pkg/target`)** | All repo source reads run strictly through `os.OpenRoot` (`2 MiB` per-file cap, symlink-refused); `--targets-from` input is capped at `4 MiB`. |
+| **Untrusted Code Isolation** | Never executes `go test` or `go generate` unsandboxed on the host. Runs inside ephemeral COW clones (`oathgate` / confined fallback) within Tier 1 `airlock --profile airgap` or Tier 2 `aegisbox` microVMs (`WAN=DENY`), with scrubbed env (`GOPROXY=off`, secrets stripped) and fail-closed exit `126` when sandboxes are absent. |
+| **Confinement (`pkg/target`, `--emit-tests`)** | All source reads and `*_dustbringer_security_test.go` writes use `os.OpenRoot` (`O_NOFOLLOW`, symlink-refused, `2 MiB` source cap, `4 MiB` `--targets-from` cap) and managed-header checks so human-authored tests are never overwritten. |
 | **Hardened Git** | Git diffs run with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, and strict ASCII ref validation. |
-| **Loopback Pinning (`doctor`)** | Any configured `OLLAMA_HOST` must resolve strictly to `127.0.0.1`, `::1`, or `localhost` (fail-closed `exit 10` otherwise). |
-| **$N=8$ Concurrency** | Target discovery and JSON import are stateless and race-free across parallel agent worktrees. |
+| **Loopback & Prompt Fencing** | `--ollama-url` / `OLLAMA_HOST` pin strictly to `127.0.0.1`, `::1`, or `localhost` (proxies/redirects blocked, fail-closed `exit 10`); AST snippets are fenced inside `<untrusted_artifact>` delimiters; `--llm-prepare` mints single-use HMAC-SHA512 `eval_token`s. |
+| **$N=8$ Concurrency & Caps** | Per-call/target timeouts with `PGID` `SIGKILL` teardown prevent ReDoS/fork-bomb hangs; Tier 2 microVMs are bounded by a cross-process 2-slot `flock` semaphore. |
 
 ## License
 
