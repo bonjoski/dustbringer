@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/dustbringer/pkg/oracle"
+	"github.com/bonjoski/dustbringer/pkg/sandbox"
 	"github.com/bonjoski/dustbringer/pkg/target"
 	"github.com/bonjoski/dustbringer/pkg/version"
 )
@@ -172,6 +173,7 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 		return err
 	}
 
+	var gauntletBudget time.Duration
 	if *gauntlet != "" {
 		d, err := time.ParseDuration(*gauntlet)
 		if err != nil || d <= 0 {
@@ -182,6 +184,7 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 				ExitCode: exitUsage,
 			}
 		}
+		gauntletBudget = d
 	}
 
 	absRepo, err := filepath.Abs(*repo)
@@ -193,7 +196,6 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 		}
 	}
 
-	start := time.Now()
 	var discovered []oracle.TargetFunc
 
 	if *targetsFrom != "" {
@@ -218,34 +220,32 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 
 	discovered = oracle.SortTargets(discovered)
 
-	// UNIT-01 delivers deterministic multi-surface discovery & receipt schema.
-	// Fail closed if execution-only flags are requested before UNIT-02/03/04 land.
-	if *emitTests || *gauntlet != "" {
+	// --emit-tests requires delta-debugging minimization & explainer (UNIT-04).
+	if *emitTests {
 		return &FixForwardError{
 			Code:     "ERR_NOT_IMPLEMENTED",
-			Message:  "--emit-tests and --gauntlet require sandboxed execution (scheduled in UNIT-02/03/04)",
-			Hint:     "run 'dustbringer check --diff <ref> --json' for target discovery in v0.1.0",
+			Message:  "--emit-tests requires delta-debugging minimization and explainer (scheduled in UNIT-04)",
+			Hint:     "run 'dustbringer check --diff <ref> --json' for sandboxed counterfactual execution",
 			ExitCode: exitFailClose,
 		}
 	}
-	_ = *unsafeNoSandbox
 
 	diffBaseLabel := effectiveDiff
 	if diffBaseLabel == "" && *targetsFrom != "" {
 		diffBaseLabel = "targets-from:" + *targetsFrom
 	}
 
-	receipt := oracle.ProofReceipt{
-		SchemaVersion:  oracle.SchemaVersion,
-		DiffBase:       diffBaseLabel,
-		TargetsTested:  len(discovered),
-		PayloadsRun:    0,
-		PayloadClasses: []string{},
-		BypassesFound:  0,
-		DurationMS:     time.Since(start).Milliseconds(),
-		SandboxTier:    "discovery-only",
-		Targets:        discovered,
+	runRes, err := sandbox.Run(ctx, sandbox.ExecOptions{
+		RepoDir:              absRepo,
+		DiffBase:             diffBaseLabel,
+		Targets:              discovered,
+		AllowUnsafeNoSandbox: *unsafeNoSandbox,
+		TotalBudget:          gauntletBudget,
+	})
+	if err != nil {
+		return mapTargetErr(err)
 	}
+	receipt := runRes.Receipt
 
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
@@ -328,7 +328,41 @@ func mapTargetErr(err error) error {
 	if errors.As(err, &ff) {
 		return ff
 	}
+	var se *sandbox.SandboxError
+	if errors.As(err, &se) {
+		code := se.ExitCode
+		if code == 0 {
+			code = exitFailClose
+		}
+		return &FixForwardError{
+			Code:     se.Code,
+			Message:  se.Message,
+			Hint:     se.Hint,
+			ExitCode: code,
+		}
+	}
 	switch {
+	case errors.Is(err, sandbox.ErrSandboxUnavailable):
+		return &FixForwardError{
+			Code:     "ERR_SANDBOX_UNAVAILABLE",
+			Message:  err.Error(),
+			Hint:     "install bonjoski/tap/airlock or bonjoski/tap/aegisbox, or pass --unsafe-no-sandbox on trusted local repos",
+			ExitCode: exitSandboxUnavailable,
+		}
+	case errors.Is(err, sandbox.ErrSymlinkRefused):
+		return &FixForwardError{
+			Code:     "ERR_SYMLINK_REFUSED",
+			Message:  err.Error(),
+			Hint:     "remove unsafe symlinks from repository or state directory",
+			ExitCode: exitSandboxUnavailable,
+		}
+	case errors.Is(err, sandbox.ErrHarnessIncomplete):
+		return &FixForwardError{
+			Code:     "ERR_HARNESS_INCOMPLETE",
+			Message:  err.Error(),
+			Hint:     "target package failed compilation or exited before completing sandboxed harness",
+			ExitCode: exitFailClose,
+		}
 	case errors.Is(err, target.ErrInvalidGitRef):
 		return &FixForwardError{
 			Code:     "ERR_INVALID_GIT_REF",
@@ -373,14 +407,17 @@ func mapTargetErr(err error) error {
 }
 
 func printCheckText(w io.Writer, r oracle.ProofReceipt) {
-	fmt.Fprintf(w, "dustbringer check (%s): base=%s targets=%d tier=%s duration=%dms\n",
-		r.SchemaVersion, r.DiffBase, r.TargetsTested, r.SandboxTier, r.DurationMS)
+	fmt.Fprintf(w, "dustbringer check (%s): base=%s targets=%d payloads=%d bypasses=%d tier=%s duration=%dms\n",
+		r.SchemaVersion, r.DiffBase, r.TargetsTested, r.PayloadsRun, r.BypassesFound, r.SandboxTier, r.DurationMS)
 	for _, t := range r.Targets {
 		qual := t.FuncName
 		if t.ReceiverType != "" {
 			qual = fmt.Sprintf("(%s).%s", t.ReceiverType, t.FuncName)
 		}
 		fmt.Fprintf(w, "  - [%s/%s] %s (%s:%d)\n", t.Surface, t.Archetype, qual, t.File, t.StartLine)
+	}
+	for _, cx := range r.Counterexamples {
+		fmt.Fprintf(w, "  ! [%s] %s: %s (input=%s)\n", cx.FailureClass, cx.Target.FuncName, cx.RuntimeWhy, cx.InputExpr)
 	}
 }
 
