@@ -187,22 +187,25 @@ func TestCLI_CheckEmitCoppermindAndMCPStdio(t *testing.T) {
 	dir := initBranchGuardTestRepo(t)
 
 	// Install mock coppermind on PATH.
-	binDir := t.TempDir()
+	origPATH := os.Getenv("PATH")
+	mockCoppermindDir := t.TempDir()
+	mockCoppermind := filepath.Join(mockCoppermindDir, "coppermind")
+	script := "#!/bin/sh\ncat >/dev/null\necho '{\"id\":\"mem_unit05_1\",\"category\":\"dead_end\",\"scope\":\"bonjoski/dustbringer\"}'\n"
+	if err := os.WriteFile(mockCoppermind, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	strippedBinDir := t.TempDir()
 	for _, tool := range []string{"go", "git"} {
 		realPath, err := exec.LookPath(tool)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Symlink(realPath, filepath.Join(binDir, tool)); err != nil {
+		if err := os.Symlink(realPath, filepath.Join(strippedBinDir, tool)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	mockCoppermind := filepath.Join(binDir, "coppermind")
-	script := "#!/bin/sh\ncat >/dev/null\necho '{\"id\":\"mem_unit05_1\",\"category\":\"dead_end\",\"scope\":\"bonjoski/dustbringer\"}'\n"
-	if err := os.WriteFile(mockCoppermind, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir)
+	t.Setenv("PATH", strippedBinDir)
 
 	// Test MCP STDIO prepare + submit + emit_coppermind in one process session.
 	var prepBuf bytes.Buffer
@@ -323,6 +326,9 @@ func TestCLI_CheckEmitCoppermindAndMCPStdio(t *testing.T) {
 	if !strings.Contains(bypassOut.String(), "ERR_SANDBOX_UNAVAILABLE") {
 		t.Fatalf("expected ERR_SANDBOX_UNAVAILABLE when server lacks --unsafe-no-sandbox, got %s", bypassOut.String())
 	}
+
+	// Restore full toolchain PATH (with mock coppermind prepended) so Linux go test -race has gcc/cc/as/ld.
+	t.Setenv("PATH", mockCoppermindDir+string(os.PathListSeparator)+origPATH)
 
 	// Fresh token for actual --unsafe-no-sandbox server CLI invocation.
 	var step1bOut bytes.Buffer
