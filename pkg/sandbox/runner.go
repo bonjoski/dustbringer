@@ -63,17 +63,25 @@ func Run(ctx context.Context, opts ExecOptions) (*RunResult, error) {
 	return sess.Run(ctx)
 }
 
-func resolveTargetMutations(t oracle.TargetFunc, custom map[string][]mutate.Mutation) []mutate.Mutation {
+func resolveTargetMutations(t oracle.TargetFunc, custom, additional map[string][]mutate.Mutation) []mutate.Mutation {
+	var base []mutate.Mutation
 	if custom != nil {
 		if muts, ok := custom[TargetKey(t)]; ok {
-			out := make([]mutate.Mutation, len(muts))
+			base = make([]mutate.Mutation, len(muts))
 			for i, m := range muts {
-				out[i] = m.Clone()
+				base[i] = m.Clone()
 			}
-			return out
 		}
 	}
-	return mutate.CorpusForTarget(t)
+	if base == nil {
+		base = mutate.CorpusForTarget(t)
+	}
+	if additional != nil {
+		if extra, ok := additional[TargetKey(t)]; ok && len(extra) > 0 {
+			return mutate.MergeMutations(base, extra)
+		}
+	}
+	return base
 }
 
 func selectPackageTier(risk PackageRisk, opts ExecOptions) (tier string, binPath string, err error) {

@@ -170,7 +170,7 @@ func (s *Session) Run(ctx context.Context) (*RunResult, error) {
 		var fuzzPlans []TargetPlan
 
 		for _, t := range byPkg[pkgDir] {
-			muts := resolveTargetMutations(t, s.opts.CustomMutations)
+			muts := resolveTargetMutations(t, s.opts.CustomMutations, s.opts.AdditionalMutations)
 			if len(muts) == 0 {
 				continue
 			}

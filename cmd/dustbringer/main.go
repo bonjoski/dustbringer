@@ -7,13 +7,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -73,6 +70,8 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		return handleErr(runCheck(ctx, rest, stdin, stdout), stderr)
 	case "doctor":
 		return handleErr(runDoctor(ctx, rest, stdout), stderr)
+	case "mcp":
+		return handleErr(runMCP(ctx, rest, stdin, stdout), stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "dustbringer v%s\n", version.Version)
 		return exitOK
@@ -114,6 +113,7 @@ Usage:
 Commands:
   check     Discover and fuzz modified defensive functions, methods, http.Handlers, and Fuzz* targets
   doctor    Verify Go toolchain, git, sandbox binaries (airlock/aegisbox/oathgate), and loopback OLLAMA_HOST
+  mcp       Run zero-API-key STDIO MCP server (dustbringer_mutate_prepare / dustbringer_mutate_submit)
   version   Print dustbringer version
   help      Show this help message
 `)
@@ -158,6 +158,28 @@ func parseFlags(fs *flag.FlagSet, args []string, stdout io.Writer) (helpShown bo
 	return false, nil
 }
 
+type checkConfig struct {
+	Repo              string
+	DiffRef           string
+	TargetsFrom       string
+	TargetsFromJSON   string
+	EmitTests         bool
+	GauntletBudget    time.Duration
+	UnsafeNoSandbox   bool
+	UseLLM            bool
+	OllamaURL         string
+	LLMModel          string
+	LLMPrepare        bool
+	LLMSubmit         string
+	LLMSubmitJSON     string
+	LLMToken          string
+	StateDir          string
+	EmitCoppermind    bool
+	CoppermindProject string
+	CoppermindScope   string
+	Evaluator         *mutate.HostMutationEvaluator
+}
+
 func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -171,9 +193,52 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 	gauntlet := fs.String("gauntlet", "", "optional gauntlet duration budget (e.g. 60s)")
 	jsonOut := fs.Bool("json", false, "emit Proof-of-Defense JSON receipt")
 	unsafeNoSandbox := fs.Bool("unsafe-no-sandbox", false, "allow unsandboxed local test execution on trusted repos")
+	useLLM := fs.Bool("llm", false, "enable opt-in local loopback Ollama branch-guided mutator (127.0.0.1/::1 only)")
+	ollamaURL := fs.String("ollama-url", "", "loopback Ollama URL (defaults to OLLAMA_HOST or http://127.0.0.1:11434)")
+	llmModel := fs.String("llm-model", mutate.DefaultOllamaModel, "local Ollama model name when --llm is enabled")
+	llmPrepare := fs.Bool("llm-prepare", false, "emit <4 KiB <untrusted_artifact>-fenced prompt packet and eval_token JSON for zero-key MCP/host evaluation")
+	llmSubmit := fs.String("llm-submit", "", "path to host-evaluated candidate JSON file (or '-' for stdin) from --llm-prepare")
+	llmToken := fs.String("llm-token", "", "single-use eval_token for --llm-submit (optional if embedded in candidate JSON)")
+	stateDir := fs.String("state-dir", "", "state directory for VM locks and MCP eval_token replay ledger")
+	emitCoppermind := fs.Bool("emit-coppermind", false, "emit sanitized dead_end/guardrail memories via coppermind remember")
+	coppermindProject := fs.String("coppermind-project", "", "optional coppermind project vault override")
+	coppermindScope := fs.String("coppermind-scope", "", "optional coppermind scope override")
 
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil || helpShown {
 		return err
+	}
+
+	llmModeCount := 0
+	if *useLLM {
+		llmModeCount++
+	}
+	if *llmPrepare {
+		llmModeCount++
+	}
+	if *llmSubmit != "" {
+		llmModeCount++
+	}
+	if llmModeCount > 1 {
+		return &FixForwardError{
+			Code:     "ERR_INVALID_FLAGS",
+			Message:  "--llm, --llm-prepare, and --llm-submit are mutually exclusive",
+			Hint:     "choose one mutation mode per invocation",
+			ExitCode: exitUsage,
+		}
+	}
+	if *targetsFrom == "-" && *llmSubmit == "-" {
+		return &FixForwardError{
+			Code:     "ERR_INVALID_FLAGS",
+			Message:  "--targets-from - and --llm-submit - cannot both read from stdin",
+			Hint:     "pass at least one input as a regular file path",
+			ExitCode: exitUsage,
+		}
+	}
+
+	if strings.TrimSpace(*ollamaURL) != "" {
+		if _, err := mutate.ValidateAndPinLoopbackURL(*ollamaURL); err != nil {
+			return mapTargetErr(err)
+		}
 	}
 
 	var gauntletBudget time.Duration
@@ -190,42 +255,199 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 		gauntletBudget = d
 	}
 
-	absRepo, err := filepath.Abs(*repo)
+	cfg := checkConfig{
+		Repo:              *repo,
+		DiffRef:           *diffRef,
+		TargetsFrom:       *targetsFrom,
+		EmitTests:         *emitTests,
+		GauntletBudget:    gauntletBudget,
+		UnsafeNoSandbox:   *unsafeNoSandbox,
+		UseLLM:            *useLLM,
+		OllamaURL:         *ollamaURL,
+		LLMModel:          *llmModel,
+		LLMPrepare:        *llmPrepare,
+		LLMSubmit:         *llmSubmit,
+		LLMToken:          *llmToken,
+		StateDir:          *stateDir,
+		EmitCoppermind:    *emitCoppermind,
+		CoppermindProject: *coppermindProject,
+		CoppermindScope:   *coppermindScope,
+	}
+
+	if *llmPrepare {
+		bundle, err := executePrepare(ctx, cfg, stdin)
+		if err != nil {
+			return err
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(bundle)
+	}
+
+	receipt, err := executeCheck(ctx, cfg, stdin)
 	if err != nil {
-		return &FixForwardError{
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(receipt)
+	}
+
+	printCheckText(stdout, receipt)
+	return nil
+}
+
+func resolveTargetsAndRepo(ctx context.Context, cfg checkConfig, stdin io.Reader) (absRepo, diffBaseLabel string, discovered []oracle.TargetFunc, err error) {
+	absRepo, err = filepath.Abs(cfg.Repo)
+	if err != nil {
+		return "", "", nil, &FixForwardError{
 			Code:     "ERR_INVALID_REPO",
-			Message:  fmt.Sprintf("resolve repo path %q: %v", *repo, err),
+			Message:  fmt.Sprintf("resolve repo path %q: %v", cfg.Repo, err),
 			ExitCode: exitFailClose,
 		}
 	}
 
-	var discovered []oracle.TargetFunc
-
-	if *targetsFrom != "" {
-		imported, err := loadTargetsFrom(absRepo, *targetsFrom, stdin)
-		if err != nil {
-			return mapTargetErr(err)
+	if cfg.TargetsFromJSON != "" {
+		imported, ierr := target.ImportShadesmarTargets(strings.NewReader(cfg.TargetsFromJSON), absRepo)
+		if ierr != nil {
+			return "", "", nil, mapTargetErr(ierr)
+		}
+		discovered = append(discovered, imported...)
+	} else if cfg.TargetsFrom != "" {
+		imported, ierr := loadTargetsFrom(absRepo, cfg.TargetsFrom, stdin)
+		if ierr != nil {
+			return "", "", nil, mapTargetErr(ierr)
 		}
 		discovered = append(discovered, imported...)
 	}
 
-	effectiveDiff := *diffRef
-	if effectiveDiff == "" && *targetsFrom == "" {
+	effectiveDiff := cfg.DiffRef
+	if effectiveDiff == "" && cfg.TargetsFrom == "" && cfg.TargetsFromJSON == "" {
 		effectiveDiff = "HEAD"
 	}
 	if effectiveDiff != "" {
-		diffTargets, err := target.ScanDiffTargets(ctx, absRepo, effectiveDiff)
-		if err != nil {
-			return mapTargetErr(err)
+		diffTargets, derr := target.ScanDiffTargets(ctx, absRepo, effectiveDiff)
+		if derr != nil {
+			return "", "", nil, mapTargetErr(derr)
 		}
 		discovered = append(discovered, diffTargets...)
 	}
 
 	discovered = oracle.SortTargets(discovered)
 
-	diffBaseLabel := effectiveDiff
-	if diffBaseLabel == "" && *targetsFrom != "" {
-		diffBaseLabel = "targets-from:" + *targetsFrom
+	diffBaseLabel = effectiveDiff
+	if diffBaseLabel == "" && cfg.TargetsFrom != "" {
+		diffBaseLabel = "targets-from:" + cfg.TargetsFrom
+	} else if diffBaseLabel == "" && cfg.TargetsFromJSON != "" {
+		diffBaseLabel = "targets-from:inline"
+	}
+	return absRepo, diffBaseLabel, discovered, nil
+}
+
+func resolveEvaluator(cfg checkConfig) (*mutate.HostMutationEvaluator, error) {
+	if cfg.Evaluator != nil {
+		return cfg.Evaluator, nil
+	}
+	stateDir := strings.TrimSpace(cfg.StateDir)
+	if stateDir == "" {
+		var err error
+		stateDir, err = sandbox.DefaultStateDir()
+		if err != nil {
+			return nil, mapTargetErr(err)
+		}
+	}
+	ev, err := mutate.NewHostMutationEvaluator(stateDir)
+	if err != nil {
+		return nil, mapTargetErr(err)
+	}
+	return ev, nil
+}
+
+func executePrepare(ctx context.Context, cfg checkConfig, stdin io.Reader) (*mutate.PreparedMutationBundle, error) {
+	absRepo, diffBaseLabel, discovered, err := resolveTargetsAndRepo(ctx, cfg, stdin)
+	if err != nil {
+		return nil, err
+	}
+	ev, err := resolveEvaluator(cfg)
+	if err != nil {
+		return nil, err
+	}
+	bundle, err := ev.Prepare(mutate.PrepareMutationOptions{
+		RepoDir:  absRepo,
+		DiffBase: diffBaseLabel,
+		Targets:  discovered,
+	})
+	if err != nil {
+		return nil, mapTargetErr(err)
+	}
+	return bundle, nil
+}
+
+func executeCheck(ctx context.Context, cfg checkConfig, stdin io.Reader) (oracle.ProofReceipt, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var ollamaEndpoint string
+	if cfg.UseLLM {
+		ollamaEndpoint = strings.TrimSpace(cfg.OllamaURL)
+		if ollamaEndpoint == "" {
+			ollamaEndpoint = strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
+		}
+		if ollamaEndpoint == "" {
+			ollamaEndpoint = mutate.DefaultOllamaURL
+		}
+		if _, err := mutate.ValidateAndPinLoopbackURL(ollamaEndpoint); err != nil {
+			return oracle.ProofReceipt{}, mapTargetErr(err)
+		}
+	}
+
+	absRepo, diffBaseLabel, discovered, err := resolveTargetsAndRepo(ctx, cfg, stdin)
+	if err != nil {
+		return oracle.ProofReceipt{}, err
+	}
+
+	var additionalMutations map[string][]mutate.Mutation
+	var llmProvider string
+	var llmAdded int
+
+	if cfg.UseLLM && len(discovered) > 0 {
+		contexts, cerr := mutate.ExtractBranchContexts(absRepo, discovered)
+		if cerr != nil {
+			return oracle.ProofReceipt{}, mapTargetErr(cerr)
+		}
+		genRes, gerr := mutate.GenerateBranchMutationsOllama(ctx, contexts, mutate.OllamaOptions{
+			Endpoint: ollamaEndpoint,
+			Model:    cfg.LLMModel,
+		})
+		if gerr != nil {
+			return oracle.ProofReceipt{}, mapTargetErr(gerr)
+		}
+		additionalMutations = genRes.MutationsByTarget
+		llmProvider = "ollama"
+		llmAdded = genRes.AddedCount
+	} else if cfg.LLMSubmit != "" || cfg.LLMSubmitJSON != "" {
+		rawSubmit := cfg.LLMSubmitJSON
+		if rawSubmit == "" {
+			loaded, lerr := readConfinedInputBytes(cfg.LLMSubmit, "--llm-submit", stdin, 4<<20)
+			if lerr != nil {
+				return oracle.ProofReceipt{}, mapTargetErr(lerr)
+			}
+			rawSubmit = string(loaded)
+		}
+		ev, eerr := resolveEvaluator(cfg)
+		if eerr != nil {
+			return oracle.ProofReceipt{}, eerr
+		}
+		subRes, serr := ev.Submit(cfg.LLMToken, rawSubmit, discovered)
+		if serr != nil {
+			return oracle.ProofReceipt{}, mapTargetErr(serr)
+		}
+		additionalMutations = subRes.MutationsByTarget
+		llmProvider = "mcp"
+		llmAdded = subRes.AddedCount
 	}
 
 	checkStart := time.Now()
@@ -233,11 +455,13 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 		RepoDir:              absRepo,
 		DiffBase:             diffBaseLabel,
 		Targets:              discovered,
-		AllowUnsafeNoSandbox: *unsafeNoSandbox,
-		TotalBudget:          gauntletBudget,
+		AdditionalMutations:  additionalMutations,
+		AllowUnsafeNoSandbox: cfg.UnsafeNoSandbox,
+		TotalBudget:          cfg.GauntletBudget,
+		StateDir:             cfg.StateDir,
 	})
 	if err != nil {
-		return mapTargetErr(err)
+		return oracle.ProofReceipt{}, mapTargetErr(err)
 	}
 	defer func() {
 		_ = sess.Close()
@@ -245,15 +469,17 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 
 	runRes, err := sess.Run(ctx)
 	if err != nil {
-		return mapTargetErr(err)
+		return oracle.ProofReceipt{}, mapTargetErr(err)
 	}
 	receipt := runRes.Receipt
+	receipt.LLMProvider = llmProvider
+	receipt.LLMMutationsAdded = llmAdded
 
 	if len(receipt.Counterexamples) > 0 {
 		minCtx := ctx
 		var minCancel context.CancelFunc
-		if gauntletBudget > 0 {
-			minCtx, minCancel = context.WithDeadline(ctx, checkStart.Add(gauntletBudget))
+		if cfg.GauntletBudget > 0 {
+			minCtx, minCancel = context.WithDeadline(ctx, checkStart.Add(cfg.GauntletBudget))
 		}
 		probeOutcomes := make([]minimize.ProbeOutcome, len(runRes.Outcomes))
 		for i, o := range runRes.Outcomes {
@@ -285,51 +511,107 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 			minCancel()
 		}
 		if merr != nil {
-			return mapTargetErr(merr)
+			return oracle.ProofReceipt{}, mapTargetErr(merr)
 		}
 		enriched := explain.EnrichCounterexamples(minimized)
 		receipt.Counterexamples = enriched
 		receipt.BypassesFound = len(enriched)
 	}
 
-	if *emitTests && len(receipt.Counterexamples) > 0 {
+	if cfg.EmitTests && len(receipt.Counterexamples) > 0 {
 		emitRes, eerr := explain.EmitSecurityTests(absRepo, receipt.Counterexamples)
 		if eerr != nil {
-			return mapTargetErr(eerr)
+			return oracle.ProofReceipt{}, mapTargetErr(eerr)
 		}
 		receipt.EmittedTests = emitRes.EmittedFiles
 		receipt.SkippedEmits = emitRes.Skipped
 	}
 
-	receipt.DurationMS = time.Since(checkStart).Milliseconds()
-
-	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(receipt)
+	if cfg.EmitCoppermind {
+		recs, cerr := explain.EmitToCoppermind(ctx, receipt, explain.CoppermindOptions{
+			RepoDir: absRepo,
+			Project: cfg.CoppermindProject,
+			Scope:   cfg.CoppermindScope,
+		})
+		if cerr != nil {
+			return oracle.ProofReceipt{}, mapTargetErr(cerr)
+		}
+		receipt.CoppermindMemories = recs
 	}
 
-	printCheckText(stdout, receipt)
-	return nil
+	receipt.DurationMS = time.Since(checkStart).Milliseconds()
+	return receipt, nil
 }
 
 func loadTargetsFrom(repoDir, spec string, stdin io.Reader) ([]oracle.TargetFunc, error) {
 	if spec == "-" {
 		return target.ImportShadesmarTargets(stdin, repoDir)
 	}
+	var res []oracle.TargetFunc
+	err := withConfinedRegularFile(spec, "--targets-from", func(f *os.File) error {
+		var ierr error
+		res, ierr = target.ImportShadesmarTargets(f, repoDir)
+		return ierr
+	})
+	return res, err
+}
+
+func readConfinedInputBytes(spec, flagName string, stdin io.Reader, maxBytes int64) ([]byte, error) {
+	if spec == "-" {
+		data, err := io.ReadAll(io.LimitReader(stdin, maxBytes+1))
+		if err != nil {
+			return nil, &FixForwardError{
+				Code:     "ERR_INPUT_READ",
+				Message:  fmt.Sprintf("read %s stdin: %v", flagName, err),
+				ExitCode: exitFailClose,
+			}
+		}
+		if int64(len(data)) > maxBytes {
+			return nil, &FixForwardError{
+				Code:     "ERR_INPUT_TOO_LARGE",
+				Message:  fmt.Sprintf("%s input exceeds %d byte cap", flagName, maxBytes),
+				ExitCode: exitFailClose,
+			}
+		}
+		return data, nil
+	}
+	var out []byte
+	err := withConfinedRegularFile(spec, flagName, func(f *os.File) error {
+		data, rerr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		if rerr != nil {
+			return &FixForwardError{
+				Code:     "ERR_INPUT_READ",
+				Message:  fmt.Sprintf("read %s %q: %v", flagName, spec, rerr),
+				ExitCode: exitFailClose,
+			}
+		}
+		if int64(len(data)) > maxBytes {
+			return &FixForwardError{
+				Code:     "ERR_INPUT_TOO_LARGE",
+				Message:  fmt.Sprintf("%s file %q exceeds %d byte cap", flagName, spec, maxBytes),
+				ExitCode: exitFailClose,
+			}
+		}
+		out = data
+		return nil
+	})
+	return out, err
+}
+
+func withConfinedRegularFile(spec, flagName string, fn func(*os.File) error) error {
 	absSpec, err := filepath.Abs(spec)
 	if err != nil {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_TARGETS_INPUT",
-			Message:  fmt.Sprintf("resolve --targets-from %q: %v", spec, err),
+			Message:  fmt.Sprintf("resolve %s %q: %v", flagName, spec, err),
 			ExitCode: exitFailClose,
 		}
 	}
 	parentRoot, err := os.OpenRoot(filepath.Dir(absSpec))
 	if err != nil {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_TARGETS_INPUT",
-			Message:  fmt.Sprintf("open parent dir for --targets-from %q: %v", spec, err),
+			Message:  fmt.Sprintf("open parent dir for %s %q: %v", flagName, spec, err),
 			ExitCode: exitFailClose,
 		}
 	}
@@ -338,45 +620,45 @@ func loadTargetsFrom(repoDir, spec string, stdin io.Reader) ([]oracle.TargetFunc
 	base := filepath.Base(absSpec)
 	linfo, err := parentRoot.Lstat(base)
 	if err != nil {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_TARGETS_INPUT",
-			Message:  fmt.Sprintf("lstat --targets-from %q: %v", spec, err),
+			Message:  fmt.Sprintf("lstat %s %q: %v", flagName, spec, err),
 			ExitCode: exitFailClose,
 		}
 	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_SYMLINK_REFUSED",
-			Message:  fmt.Sprintf("refusing symlink --targets-from path %q", spec),
-			Hint:     "pass a regular JSON file or pipe via '--targets-from -'",
+			Message:  fmt.Sprintf("refusing symlink %s path %q", flagName, spec),
+			Hint:     fmt.Sprintf("pass a regular JSON file or pipe via '%s -'", flagName),
 			ExitCode: exitFailClose,
 		}
 	}
 	if !linfo.Mode().IsRegular() {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_TARGETS_INPUT",
-			Message:  fmt.Sprintf("--targets-from path %q is not a regular file", spec),
+			Message:  fmt.Sprintf("%s path %q is not a regular file", flagName, spec),
 			ExitCode: exitFailClose,
 		}
 	}
 	f, err := parentRoot.Open(base)
 	if err != nil {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_TARGETS_INPUT",
-			Message:  fmt.Sprintf("open --targets-from %q: %v", spec, err),
+			Message:  fmt.Sprintf("open %s %q: %v", flagName, spec, err),
 			ExitCode: exitFailClose,
 		}
 	}
 	defer f.Close()
 	finfo, err := f.Stat()
 	if err != nil || !finfo.Mode().IsRegular() || !os.SameFile(linfo, finfo) {
-		return nil, &FixForwardError{
+		return &FixForwardError{
 			Code:     "ERR_TARGETS_INPUT",
-			Message:  fmt.Sprintf("--targets-from %q changed or is not a regular file", spec),
+			Message:  fmt.Sprintf("%s %q changed or is not a regular file", flagName, spec),
 			ExitCode: exitFailClose,
 		}
 	}
-	return target.ImportShadesmarTargets(f, repoDir)
+	return fn(f)
 }
 
 func mapTargetErr(err error) error {
@@ -398,6 +680,53 @@ func mapTargetErr(err error) error {
 		}
 	}
 	switch {
+	case errors.Is(err, mutate.ErrNonLoopbackURL):
+		return &FixForwardError{
+			Code:     "ERR_NON_LOOPBACK_OLLAMA",
+			Message:  err.Error(),
+			Hint:     "pin --ollama-url / OLLAMA_HOST strictly to 127.0.0.1, ::1, or localhost",
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, mutate.ErrRedirectBlocked):
+		return &FixForwardError{
+			Code:     "ERR_OLLAMA_REDIRECT_BLOCKED",
+			Message:  err.Error(),
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, mutate.ErrInvalidLLMCandidates):
+		return &FixForwardError{
+			Code:     "ERR_INVALID_LLM_CANDIDATES",
+			Message:  err.Error(),
+			Hint:     "return valid JSON matching " + mutate.LLMMutationSchema,
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, mutate.ErrMutationTokenInvalid), errors.Is(err, mutate.ErrMutationTokenExpired),
+		errors.Is(err, mutate.ErrMutationTokenReplayed), errors.Is(err, mutate.ErrMutationTokenTargetMismatch):
+		return &FixForwardError{
+			Code:     "ERR_INVALID_LLM_TOKEN",
+			Message:  err.Error(),
+			Hint:     "re-run 'dustbringer check --llm-prepare' to mint a fresh single-use eval_token",
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, mutate.ErrBranchSourceRefused), errors.Is(err, mutate.ErrUnsafeStateDir):
+		return &FixForwardError{
+			Code:     "ERR_SYMLINK_REFUSED",
+			Message:  err.Error(),
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, explain.ErrCoppermindUnavailable):
+		return &FixForwardError{
+			Code:     "ERR_COPPERMIND_UNAVAILABLE",
+			Message:  err.Error(),
+			Hint:     "install bonjoski/tap/coppermind or omit --emit-coppermind",
+			ExitCode: exitSandboxUnavailable,
+		}
+	case errors.Is(err, explain.ErrInvalidCoppermindArg):
+		return &FixForwardError{
+			Code:     "ERR_INVALID_COPPERMIND_ARG",
+			Message:  err.Error(),
+			ExitCode: exitUsage,
+		}
 	case errors.Is(err, sandbox.ErrSandboxUnavailable):
 		return &FixForwardError{
 			Code:     "ERR_SANDBOX_UNAVAILABLE",
@@ -478,6 +807,9 @@ func mapTargetErr(err error) error {
 func printCheckText(w io.Writer, r oracle.ProofReceipt) {
 	fmt.Fprintf(w, "dustbringer check (%s): base=%s targets=%d payloads=%d bypasses=%d tier=%s duration=%dms\n",
 		r.SchemaVersion, r.DiffBase, r.TargetsTested, r.PayloadsRun, r.BypassesFound, r.SandboxTier, r.DurationMS)
+	if r.LLMProvider != "" {
+		fmt.Fprintf(w, "  * llm-mutator: provider=%s added_mutations=%d\n", r.LLMProvider, r.LLMMutationsAdded)
+	}
 	for _, t := range r.Targets {
 		qual := t.FuncName
 		if t.ReceiverType != "" {
@@ -493,6 +825,9 @@ func printCheckText(w io.Writer, r oracle.ProofReceipt) {
 	}
 	for _, s := range r.SkippedEmits {
 		fmt.Fprintf(w, "  ~ skipped test emit: %s\n", s)
+	}
+	for _, m := range r.CoppermindMemories {
+		fmt.Fprintf(w, "  * coppermind %s (%s): %s\n", m.Category, m.MemoryID, m.Target)
 	}
 }
 
@@ -524,7 +859,7 @@ func runDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 
 	ollamaHost := strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
 	if ollamaHost != "" {
-		if err := validateLoopbackURL(ctx, ollamaHost); err != nil {
+		if _, err := mutate.ValidateAndPinLoopbackURL(ollamaHost); err != nil {
 			return &FixForwardError{
 				Code:     "ERR_NON_LOOPBACK_OLLAMA",
 				Message:  err.Error(),
@@ -540,6 +875,7 @@ func runDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 		probeTool(ctx, "airlock", "--version"),
 		probeTool(ctx, "aegisbox", "--version"),
 		probeTool(ctx, "oathgate", "--version"),
+		probeTool(ctx, "coppermind", "--version"),
 	}
 
 	status := "ok"
@@ -598,56 +934,4 @@ func probeTool(ctx context.Context, name, versionFlag string) toolCheck {
 		tc.Version = line
 	}
 	return tc
-}
-
-func validateLoopbackURL(ctx context.Context, raw string) error {
-	candidate := raw
-	if !strings.Contains(candidate, "://") {
-		candidate = "http://" + candidate
-	}
-	u, err := url.Parse(candidate)
-	if err != nil {
-		return fmt.Errorf("invalid OLLAMA_HOST %q: %w", raw, err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("disallowed OLLAMA_HOST scheme %q (allowed: http, https)", u.Scheme)
-	}
-	if u.User != nil {
-		return fmt.Errorf("disallowed userinfo in OLLAMA_HOST %q", raw)
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return fmt.Errorf("disallowed path, query, or fragment in OLLAMA_HOST %q", raw)
-	}
-	if p := u.Port(); p != "" {
-		port, perr := strconv.Atoi(p)
-		if perr != nil || port < 1 || port > 65535 {
-			return fmt.Errorf("invalid OLLAMA_HOST port %q", p)
-		}
-	}
-	host := u.Hostname()
-	if host == "" {
-		return fmt.Errorf("empty OLLAMA_HOST host in %q", raw)
-	}
-	if strings.EqualFold(host, "localhost") {
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		addrs, rerr := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
-		if rerr != nil || len(addrs) == 0 {
-			return fmt.Errorf("resolve localhost in OLLAMA_HOST %q: %v", raw, rerr)
-		}
-		for _, addr := range addrs {
-			if !addr.IP.IsLoopback() {
-				return fmt.Errorf("localhost in OLLAMA_HOST %q resolved to non-loopback %s", raw, addr.IP)
-			}
-		}
-		return nil
-	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("refusing non-loopback OLLAMA_HOST %q (%s)", raw, host)
-	}
-	return nil
 }

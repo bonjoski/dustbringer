@@ -48,6 +48,8 @@ const (
 	ClassHTTPDuplicateJSON   = "http_duplicate_json"
 	ClassHTTPOversizedBody   = "http_oversized_body"
 	ClassHTTPXSSEcho         = "http_xss_echo"
+
+	ClassLLMBranchProbe = "llm_branch_probe"
 )
 
 // HTTPRequestSpec describes a deterministic httptest request for http_endpoint fuzzing.
@@ -86,6 +88,28 @@ func (m Mutation) Clone() Mutation {
 			cp.Headers = maps.Clone(m.HTTP.Headers)
 		}
 		out.HTTP = &cp
+	}
+	return out
+}
+
+// MergeMutations returns a cloned slice containing all deterministic mutations followed by
+// any novel extra mutations deduplicated by (Class, InputExpr), ensuring deterministic
+// grammar hits are never suppressed or overwritten.
+func MergeMutations(deterministic, extra []Mutation) []Mutation {
+	out := make([]Mutation, 0, len(deterministic)+len(extra))
+	seen := make(map[string]struct{}, len(deterministic)+len(extra))
+	for _, m := range deterministic {
+		key := m.Class + "\x00" + m.InputExpr
+		seen[key] = struct{}{}
+		out = append(out, m.Clone())
+	}
+	for _, m := range extra {
+		key := m.Class + "\x00" + m.InputExpr
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, m.Clone())
 	}
 	return out
 }

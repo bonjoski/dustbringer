@@ -120,6 +120,7 @@ type ExecOptions struct {
 	DiffBase             string
 	Targets              []oracle.TargetFunc
 	CustomMutations      map[string][]mutate.Mutation
+	AdditionalMutations  map[string][]mutate.Mutation
 	ForceTier            string
 	AllowUnsafeNoSandbox bool
 	PerCallTimeout       time.Duration
@@ -146,5 +147,5 @@ type RunResult struct {
 
 // TargetKey returns a stable map key matching oracle.SortTargets deduplication fields.
 func TargetKey(t oracle.TargetFunc) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%s", t.PackageDir, t.File, t.FuncName, t.ReceiverType, t.Surface)
+	return oracle.TargetKey(t)
 }
