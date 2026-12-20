@@ -474,17 +474,7 @@ func execInSandbox(
 		if disableCGO {
 			cgoVal = "0"
 		}
-		inner := []string{
-			envBin,
-			"CGO_ENABLED=" + cgoVal,
-			"GOPROXY=off",
-			"GOSUMDB=off",
-			"GONOSUMDB=*",
-			"GOTELEMETRY=off",
-			"GOFLAGS=-buildvcs=false",
-			goBin,
-		}
-		inner = append(inner, goArgs...)
+		inner := innerSandboxEnvArgs(envBin, cgoVal, goBin, opts.MaxMemoryMB, goArgs)
 		alArgs := []string{
 			"run",
 			"--profile", "airgap",
@@ -496,7 +486,7 @@ func execInSandbox(
 		}
 		alArgs = append(alArgs, inner...)
 		cmd = exec.CommandContext(ctx, binPath, alArgs...)
-		cmd.Env = scrubbedSandboxEnv(disableCGO, false)
+		cmd.Env = scrubbedSandboxEnv(disableCGO, false, 0)
 		cmd.Dir = pkgWorkDir
 
 	case TierAegisbox:
@@ -505,17 +495,7 @@ func execInSandbox(
 		if disableCGO {
 			cgoVal = "0"
 		}
-		inner := []string{
-			"env",
-			"CGO_ENABLED=" + cgoVal,
-			"GOPROXY=off",
-			"GOSUMDB=off",
-			"GONOSUMDB=*",
-			"GOTELEMETRY=off",
-			"GOFLAGS=-buildvcs=false",
-			"go",
-		}
-		inner = append(inner, goArgs...)
+		inner := innerSandboxEnvArgs("env", cgoVal, "go", opts.MaxMemoryMB, goArgs)
 		cmd = exec.CommandContext(
 			ctx,
 			binPath,
@@ -526,13 +506,13 @@ func execInSandbox(
 			"--",
 			shellQuoteArgs(inner),
 		)
-		cmd.Env = scrubbedSandboxEnv(disableCGO, true)
+		cmd.Env = scrubbedSandboxEnv(disableCGO, true, 0)
 		cmd.Dir = wsRootDir
 
 	case TierUnsafeLocal:
 		disableCGO := !risk.HasCGO && (opts.DisableRace || runtime.GOOS == "darwin")
 		cmd = exec.CommandContext(ctx, goBin, goArgs...)
-		cmd.Env = scrubbedSandboxEnv(disableCGO, false)
+		cmd.Env = scrubbedSandboxEnv(disableCGO, false, opts.MaxMemoryMB)
 		cmd.Dir = pkgWorkDir
 
 	default:
@@ -555,7 +535,24 @@ func execInSandbox(
 	return outBuf.String(), errBuf.String(), runErr
 }
 
-func scrubbedSandboxEnv(disableCGO, forMicroVM bool) []string {
+func innerSandboxEnvArgs(envBin, cgoVal, goExe string, maxMemoryMB int, goArgs []string) []string {
+	inner := []string{
+		envBin,
+		"CGO_ENABLED=" + cgoVal,
+		"GOPROXY=off",
+		"GOSUMDB=off",
+		"GONOSUMDB=*",
+		"GOTELEMETRY=off",
+		"GOFLAGS=-buildvcs=false",
+	}
+	if maxMemoryMB > 0 {
+		inner = append(inner, fmt.Sprintf("GOMEMLIMIT=%dMiB", maxMemoryMB))
+	}
+	inner = append(inner, goExe)
+	return append(inner, goArgs...)
+}
+
+func scrubbedSandboxEnv(disableCGO, forMicroVM bool, maxMemoryMB int) []string {
 	allow := map[string]bool{
 		"PATH": true,
 		"HOME": true,
@@ -582,7 +579,7 @@ func scrubbedSandboxEnv(disableCGO, forMicroVM bool) []string {
 	if disableCGO {
 		cgo = "0"
 	}
-	return append(env,
+	env = append(env,
 		"CGO_ENABLED="+cgo,
 		"GOPROXY=off",
 		"GOSUMDB=off",
@@ -593,6 +590,10 @@ func scrubbedSandboxEnv(disableCGO, forMicroVM bool) []string {
 		"GIT_TERMINAL_PROMPT=0",
 		"LC_ALL=C",
 	)
+	if maxMemoryMB > 0 {
+		env = append(env, fmt.Sprintf("GOMEMLIMIT=%dMiB", maxMemoryMB))
+	}
+	return env
 }
 
 // ParseHarnessObservationsForFuzz exposes observation line parsing for fuzz testing.

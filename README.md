@@ -88,6 +88,7 @@ go install github.com/bonjoski/dustbringer/cmd/dustbringer@latest
 | **Hardened Git** | Git diffs run with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, and strict ASCII ref validation. |
 | **Loopback & Prompt Fencing** | `--ollama-url` / `OLLAMA_HOST` pin strictly to `127.0.0.1`, `::1`, or `localhost` (proxies/redirects blocked, fail-closed `exit 10`); AST snippets are fenced inside `<untrusted_artifact>` delimiters; `--llm-prepare` mints single-use HMAC-SHA512 `eval_token`s. |
 | **$N=8$ Concurrency & Caps** | Per-call/target timeouts with `PGID` `SIGKILL` teardown prevent ReDoS/fork-bomb hangs; Tier 2 microVMs are bounded by a cross-process 2-slot `flock` semaphore. |
+| **PPMS v1 / EPVP 1.0 Policy** | Embedded `policy.manifest.json`, `dustbringer policy manifest\|validate --stdin`, and fail-closed `BONJOSKI_POLICY_DUSTBRINGER` startup & sandbox enforcement (`64 KiB` cap). |
 
 ## License
 

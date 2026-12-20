@@ -16,6 +16,7 @@
 - `check`: Scan modified Go validators, struct methods, `http.Handler` endpoints, and `Fuzz*` targets (`--repo`, `--diff`, `--targets-from`, `--emit-tests`, `--gauntlet`, `--llm`, `--ollama-url`, `--llm-model`, `--llm-prepare`, `--llm-submit`, `--llm-token`, `--state-dir`, `--emit-coppermind`, `--coppermind-project`, `--coppermind-scope`, `--json`, `--unsafe-no-sandbox`).
 - `doctor`: Verify `go`, `git`, `airlock`, `aegisbox`, `oathgate`, `coppermind`, and loopback `OLLAMA_HOST` pinning (`--json`).
 - `mcp`: Run zero-API-key STDIO MCP server (`dustbringer_mutate_prepare`, `dustbringer_mutate_submit`).
+- `policy`: Inspect embedded PPMS v1 `policy.manifest.json` (`manifest [--json]`) or validate EPVP 1.0 JSON envelopes (`validate --stdin`); startup honors `BONJOSKI_POLICY_DUSTBRINGER` fail-closed.
 - `version`: Print `dustbringer` semantic version.
 
 ## Commands

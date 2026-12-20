@@ -128,6 +128,7 @@ type ExecOptions struct {
 	TotalBudget          time.Duration
 	DisableRace          bool
 	DisableOathgate      bool
+	MaxMemoryMB          int
 	StateDir             string
 	OathgateBin          string
 	AirlockBin           string

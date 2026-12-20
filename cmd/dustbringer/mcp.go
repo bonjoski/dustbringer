@@ -8,7 +8,9 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/bonjoski/dustbringer/pkg/epvp"
 	"github.com/bonjoski/dustbringer/pkg/mutate"
 	"github.com/bonjoski/dustbringer/pkg/version"
 )
@@ -49,7 +51,7 @@ type mcpTextContent struct {
 	Text string `json:"text"`
 }
 
-func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -60,6 +62,17 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 	unsafeNoSandbox := fs.Bool("unsafe-no-sandbox", false, "allow unsandboxed local test execution on trusted repos")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil || helpShown {
 		return err
+	}
+
+	var maxMemoryMB int
+	var gauntletBudget time.Duration
+	if policyActive {
+		effBudget, perr := activePolicy.CheckExecution(*unsafeNoSandbox, 0)
+		if perr != nil {
+			return mapTargetErr(perr)
+		}
+		gauntletBudget = effBudget
+		maxMemoryMB = activePolicy.MaxMemoryMB
 	}
 
 	ev, err := mutate.NewHostMutationEvaluator(*stateDir)
@@ -95,7 +108,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 		if req.Method == "notifications/initialized" || len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
-		resp := dispatchMCPRequest(ctx, req, ev, canonDefaultRepo, *stateDir, *unsafeNoSandbox)
+		resp := dispatchMCPRequest(ctx, req, ev, canonDefaultRepo, *stateDir, *unsafeNoSandbox, maxMemoryMB, gauntletBudget)
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}
@@ -112,6 +125,8 @@ func dispatchMCPRequest(
 	ev *mutate.HostMutationEvaluator,
 	defaultRepo, stateDir string,
 	defaultUnsafe bool,
+	maxMemoryMB int,
+	gauntletBudget time.Duration,
 ) jsonRPCResponse {
 	resp := jsonRPCResponse{JSONRPC: "2.0", ID: req.ID}
 
@@ -233,7 +248,9 @@ func dispatchMCPRequest(
 				DiffRef:           args.Diff,
 				TargetsFromJSON:   args.TargetsFromJSON,
 				EmitTests:         args.EmitTests,
+				GauntletBudget:    gauntletBudget,
 				UnsafeNoSandbox:   defaultUnsafe,
+				MaxMemoryMB:       maxMemoryMB,
 				LLMSubmitJSON:     args.CandidatesJSON,
 				LLMToken:          args.EvalToken,
 				StateDir:          stateDir,

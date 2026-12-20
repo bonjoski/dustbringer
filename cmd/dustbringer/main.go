@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bonjoski/dustbringer/pkg/epvp"
 	"github.com/bonjoski/dustbringer/pkg/explain"
 	"github.com/bonjoski/dustbringer/pkg/minimize"
 	"github.com/bonjoski/dustbringer/pkg/mutate"
@@ -65,13 +66,30 @@ func runWithIO(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	sub := args[0]
 	rest := args[1:]
 
+	var activePolicy epvp.Policy
+	var policyActive bool
+	if sub != "policy" && sub != "help" && sub != "--help" && sub != "-h" {
+		var pErr error
+		activePolicy, policyActive, pErr = epvp.LoadFromEnv()
+		if pErr != nil {
+			return handleErr(&FixForwardError{
+				Code:     "ERR_POLICY_INVALID",
+				Message:  pErr.Error(),
+				Hint:     "validate policy with 'dustbringer policy validate --stdin' or unset BONJOSKI_POLICY_DUSTBRINGER",
+				ExitCode: exitFailClose,
+			}, stderr)
+		}
+	}
+
 	switch sub {
 	case "check":
-		return handleErr(runCheck(ctx, rest, stdin, stdout), stderr)
+		return handleErr(runCheck(ctx, rest, stdin, stdout, activePolicy, policyActive), stderr)
 	case "doctor":
-		return handleErr(runDoctor(ctx, rest, stdout), stderr)
+		return handleErr(runDoctor(ctx, rest, stdout, activePolicy, policyActive), stderr)
 	case "mcp":
-		return handleErr(runMCP(ctx, rest, stdin, stdout), stderr)
+		return handleErr(runMCP(ctx, rest, stdin, stdout, activePolicy, policyActive), stderr)
+	case "policy":
+		return runPolicy(rest, stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "dustbringer v%s\n", version.Version)
 		return exitOK
@@ -114,6 +132,7 @@ Commands:
   check     Discover and fuzz modified defensive functions, methods, http.Handlers, and Fuzz* targets
   doctor    Verify Go toolchain, git, sandbox binaries (airlock/aegisbox/oathgate), and loopback OLLAMA_HOST
   mcp       Run zero-API-key STDIO MCP server (dustbringer_mutate_prepare / dustbringer_mutate_submit)
+  policy    Inspect PPMS v1 manifest or validate EPVP 1.0 policy (--stdin)
   version   Print dustbringer version
   help      Show this help message
 `)
@@ -166,6 +185,9 @@ type checkConfig struct {
 	EmitTests         bool
 	GauntletBudget    time.Duration
 	UnsafeNoSandbox   bool
+	MaxMemoryMB       int
+	Policy            epvp.Policy
+	PolicyActive      bool
 	UseLLM            bool
 	OllamaURL         string
 	LLMModel          string
@@ -180,7 +202,7 @@ type checkConfig struct {
 	Evaluator         *mutate.HostMutationEvaluator
 }
 
-func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer) error {
+func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -255,6 +277,21 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 		gauntletBudget = d
 	}
 
+	var maxMemoryMB int
+	if policyActive {
+		effBudget, perr := activePolicy.CheckExecution(*unsafeNoSandbox, gauntletBudget)
+		if perr != nil {
+			return mapTargetErr(perr)
+		}
+		gauntletBudget = effBudget
+		maxMemoryMB = activePolicy.MaxMemoryMB
+		if *useLLM && strings.TrimSpace(*ollamaURL) != "" {
+			if eerr := activePolicy.CheckEndpoint(*ollamaURL); eerr != nil {
+				return mapTargetErr(eerr)
+			}
+		}
+	}
+
 	cfg := checkConfig{
 		Repo:              *repo,
 		DiffRef:           *diffRef,
@@ -262,6 +299,9 @@ func runCheck(ctx context.Context, args []string, stdin io.Reader, stdout io.Wri
 		EmitTests:         *emitTests,
 		GauntletBudget:    gauntletBudget,
 		UnsafeNoSandbox:   *unsafeNoSandbox,
+		MaxMemoryMB:       maxMemoryMB,
+		Policy:            activePolicy,
+		PolicyActive:      policyActive,
 		UseLLM:            *useLLM,
 		OllamaURL:         *ollamaURL,
 		LLMModel:          *llmModel,
@@ -402,6 +442,11 @@ func executeCheck(ctx context.Context, cfg checkConfig, stdin io.Reader) (oracle
 		if _, err := mutate.ValidateAndPinLoopbackURL(ollamaEndpoint); err != nil {
 			return oracle.ProofReceipt{}, mapTargetErr(err)
 		}
+		if cfg.PolicyActive {
+			if err := cfg.Policy.CheckEndpoint(ollamaEndpoint); err != nil {
+				return oracle.ProofReceipt{}, mapTargetErr(err)
+			}
+		}
 	}
 
 	absRepo, diffBaseLabel, discovered, err := resolveTargetsAndRepo(ctx, cfg, stdin)
@@ -457,6 +502,7 @@ func executeCheck(ctx context.Context, cfg checkConfig, stdin io.Reader) (oracle
 		Targets:              discovered,
 		AdditionalMutations:  additionalMutations,
 		AllowUnsafeNoSandbox: cfg.UnsafeNoSandbox,
+		MaxMemoryMB:          cfg.MaxMemoryMB,
 		TotalBudget:          cfg.GauntletBudget,
 		StateDir:             cfg.StateDir,
 	})
@@ -680,6 +726,27 @@ func mapTargetErr(err error) error {
 		}
 	}
 	switch {
+	case errors.Is(err, epvp.ErrSandboxRequired):
+		return &FixForwardError{
+			Code:     "ERR_POLICY_SANDBOX_REQUIRED",
+			Message:  err.Error(),
+			Hint:     "remove --unsafe-no-sandbox or update BONJOSKI_POLICY_DUSTBRINGER",
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, epvp.ErrFuzzBudgetExceeded):
+		return &FixForwardError{
+			Code:     "ERR_POLICY_BUDGET_EXCEEDED",
+			Message:  err.Error(),
+			Hint:     "lower --gauntlet duration within BONJOSKI_POLICY_DUSTBRINGER max_fuzz_seconds",
+			ExitCode: exitFailClose,
+		}
+	case errors.Is(err, epvp.ErrEndpointBlocked):
+		return &FixForwardError{
+			Code:     "ERR_POLICY_ENDPOINT_BLOCKED",
+			Message:  err.Error(),
+			Hint:     "use an allowed loopback endpoint not covered by blocked_target_cidrs",
+			ExitCode: exitFailClose,
+		}
 	case errors.Is(err, mutate.ErrNonLoopbackURL):
 		return &FixForwardError{
 			Code:     "ERR_NON_LOOPBACK_OLLAMA",
@@ -846,7 +913,7 @@ type doctorReport struct {
 	Tools      []toolCheck `json:"tools"`
 }
 
-func runDoctor(ctx context.Context, args []string, stdout io.Writer) error {
+func runDoctor(ctx context.Context, args []string, stdout io.Writer, activePolicy epvp.Policy, policyActive bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -865,6 +932,11 @@ func runDoctor(ctx context.Context, args []string, stdout io.Writer) error {
 				Message:  err.Error(),
 				Hint:     "unset OLLAMA_HOST or pin it strictly to 127.0.0.1 / ::1 / localhost",
 				ExitCode: exitFailClose,
+			}
+		}
+		if policyActive {
+			if err := activePolicy.CheckEndpoint(ollamaHost); err != nil {
+				return mapTargetErr(err)
 			}
 		}
 	}

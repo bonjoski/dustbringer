@@ -161,7 +161,8 @@ func TestAdversarial_ZeroPrivateReferenceHygiene(t *testing.T) {
 			return nil
 		}
 		if !strings.HasSuffix(p, ".go") && !strings.HasSuffix(p, ".md") &&
-			!strings.HasSuffix(p, ".yml") && !strings.HasSuffix(p, ".yaml") &&
+			!strings.HasSuffix(p, ".json") && !strings.HasSuffix(p, ".yml") &&
+			!strings.HasSuffix(p, ".yaml") &&
 			p != "llms.txt" && p != "Makefile" && p != "go.mod" {
 			return nil
 		}
@@ -617,7 +618,7 @@ func TestAdversarial_DocParityAndMetadata(t *testing.T) {
 			t.Errorf("llms.txt missing link to %s", uc)
 		}
 	}
-	for _, cmd := range []string{"check", "doctor", "mcp", "version"} {
+	for _, cmd := range []string{"check", "doctor", "mcp", "policy", "version"} {
 		if !strings.Contains(string(llmsRaw), cmd) {
 			t.Errorf("llms.txt missing command %q", cmd)
 		}
