@@ -3,6 +3,7 @@ package oracle
 import (
 	"bytes"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -290,6 +291,14 @@ func evaluateHTTPEndpoint(obs Observation) Verdict {
 			RuntimeWhy:   "HTTP response leaked internal Go stack trace or panic diagnostic",
 		}
 	}
+	if reason, unsafe := detectUnsafeCORS(obs.HTTPHeaders); unsafe {
+		return Verdict{
+			Broken:       true,
+			FailureClass: FailureBypass,
+			RuleID:       "oracle.http.wildcard_cors",
+			RuntimeWhy:   reason,
+		}
+	}
 
 	requiresAuth := obs.RequiresAuth || IsAuthTaggedTarget(obs.Target)
 	switch obs.PayloadClass {
@@ -399,6 +408,26 @@ func evaluateHTTPEndpoint(obs Observation) Verdict {
 				FailureClass: FailureBypass,
 				RuleID:       "oracle.http.duplicate_json_override",
 				RuntimeWhy:   "HTTP handler accepted duplicate JSON keys and echoed overridden privileged field",
+			}
+		}
+
+	case "http_dcr_unauth":
+		if IsDCRTaggedTarget(obs.Target) && strings.Contains(strings.ToLower(obs.InputExpr), "/register") && obs.HTTPStatus >= 200 && obs.HTTPStatus < 300 {
+			return Verdict{
+				Broken:       true,
+				FailureClass: FailureBypass,
+				RuleID:       "oracle.http.dcr_unauth_accept",
+				RuntimeWhy:   fmt.Sprintf("MCP/DCR HTTP handler returned %d on unauthenticated POST /register instead of 403 Forbidden", obs.HTTPStatus),
+			}
+		}
+
+	case "http_dns_rebinding_csrf":
+		if IsMCPOrLoopbackHTTPTarget(obs.Target) && hasDNSRebindingOrOriginExpr(obs.InputExpr) && obs.HTTPStatus >= 200 && obs.HTTPStatus < 300 {
+			return Verdict{
+				Broken:       true,
+				FailureClass: FailureBypass,
+				RuleID:       "oracle.http.dns_rebinding_csrf_accept",
+				RuntimeWhy:   fmt.Sprintf("MCP/loopback HTTP handler returned %d on DNS-rebinding Host or untrusted Origin probe instead of 403 Forbidden", obs.HTTPStatus),
 			}
 		}
 	}
@@ -644,6 +673,99 @@ func detectDuplicateJSONPrivilegeEcho(body string) bool {
 		strings.Contains(compact, `"amount":-100`)
 }
 
+func detectUnsafeCORS(headers map[string]string) (string, bool) {
+	acao, ok := findHeaderCI(headers, "Access-Control-Allow-Origin")
+	if !ok {
+		return "", false
+	}
+	for _, part := range strings.Split(acao, ",") {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "*" {
+			return "HTTP response emitted wildcard Access-Control-Allow-Origin: *", true
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "attacker.example") || strings.Contains(lower, "evil.example") || lower == "null" {
+			return fmt.Sprintf("HTTP response reflected untrusted Access-Control-Allow-Origin: %q", trimmed), true
+		}
+	}
+	return "", false
+}
+
+func hasDNSRebindingOrOriginExpr(inputExpr string) bool {
+	if inputExpr == "" {
+		return true
+	}
+	lower := strings.ToLower(inputExpr)
+	return strings.Contains(lower, "attacker.example") ||
+		strings.Contains(lower, "evil.example") ||
+		strings.Contains(inputExpr, `"Origin"`)
+}
+
+// IsMCPOrLoopbackHTTPTarget reports whether t belongs to an MCP, SSE, or loopback HTTP surface
+// that must enforce strict Host pinning, Origin checks, and default-deny DCR.
+// Public health/metrics/auth-entry endpoints are excluded unless strong MCP tokens appear on the handler itself.
+func IsMCPOrLoopbackHTTPTarget(t TargetFunc) bool {
+	if isPublicExemptHTTPTarget(t) {
+		return false
+	}
+	return targetHasAnyWord(t, true, "mcp", "sse", "jsonrpc", "loopback", "dcr")
+}
+
+// IsDCRTaggedTarget reports whether t is an MCP, SSE, or OAuth DCR registration endpoint.
+// Standard user signup/register handlers and public health endpoints are excluded.
+func IsDCRTaggedTarget(t TargetFunc) bool {
+	if isPublicExemptHTTPTarget(t) {
+		return false
+	}
+	if targetHasAnyWord(t, true, "mcp", "sse", "dcr") {
+		return true
+	}
+	return targetHasAnyWord(t, false, "oauth") && targetHasAnyWord(t, false, "register")
+}
+
+func isPublicExemptHTTPTarget(t TargetFunc) bool {
+	handlerWords := identWordSet(t.FuncName, t.ReceiverType, path.Base(t.File))
+	for _, strong := range []string{"mcp", "sse", "dcr", "jsonrpc"} {
+		if _, ok := handlerWords[strong]; ok {
+			return false
+		}
+	}
+	for _, pub := range []string{
+		"health", "healthz", "ready", "readyz", "live", "livez", "ping",
+		"metrics", "version", "public", "favicon", "robots",
+		"login", "signin", "signup", "logout", "callback",
+	} {
+		if _, ok := handlerWords[pub]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func identWordSet(parts ...string) map[string]struct{} {
+	words := make(map[string]struct{})
+	for _, src := range parts {
+		for _, w := range splitIdentWords(src) {
+			words[w] = struct{}{}
+		}
+	}
+	return words
+}
+
+func targetHasAnyWord(t TargetFunc, includePkg bool, candidates ...string) bool {
+	parts := []string{t.FuncName, t.ReceiverType, t.File}
+	if includePkg {
+		parts = append(parts, t.PackageName, t.PackageDir)
+	}
+	words := identWordSet(parts...)
+	for _, c := range candidates {
+		if _, ok := words[c]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func findHeaderCI(headers map[string]string, name string) (string, bool) {
 	for _, k := range sortedHeaderKeys(headers) {
 		if strings.EqualFold(k, name) {
@@ -791,6 +913,9 @@ func IsAdversarialCandidate(t TargetFunc, failureClass, payloadClass, ruleID str
 			_, unsafe := IsUnsafePath(s)
 			return unsafe || strings.Contains(s, "..;")
 		}
+		if payloadClass == "http_dcr_unauth" {
+			return strings.Contains(strings.ToLower(s), "/register")
+		}
 		return true
 	}
 	switch t.Archetype {
@@ -806,7 +931,26 @@ func IsAdversarialCandidate(t TargetFunc, failureClass, payloadClass, ruleID str
 	}
 }
 
-// IsAdversarialSSRF reports whether raw still represents a loopback, private/metadata IP,
+// IsAdversarialHTTPHeaders reports whether headers preserve the adversarial property for an HTTP payload class.
+func IsAdversarialHTTPHeaders(payloadClass, ruleID string, headers map[string]string) bool {
+	if payloadClass != "http_dns_rebinding_csrf" {
+		return true
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, "Origin") && strings.TrimSpace(v) != "" {
+			return true
+		}
+		if strings.EqualFold(k, "Host") {
+			lower := strings.ToLower(v)
+			if strings.Contains(lower, "attacker.example") || strings.Contains(lower, "evil.example") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsAdversarialSSRF reports whether raw represents a loopback, private/metadata IP,
 // alt-base IP, disallowed scheme, CRLF, or userinfo authority confusion probe.
 func IsAdversarialSSRF(raw string) bool {
 	if raw == "" {

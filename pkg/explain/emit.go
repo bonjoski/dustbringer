@@ -876,6 +876,25 @@ func renderHTTPRegressionBody(buf *bytes.Buffer, rd resolvedDecl) {
 		buf.WriteString("\t\tif rec.Code >= 500 {\n\t\t\tt.Fatalf(\"unexpected 5xx status %d on adversarial HTTP input\", rec.Code)\n\t\t}\n")
 	case cx.RuleID == "oracle.http.stack_trace_leak":
 		buf.WriteString("\t\tif strings.Contains(body, \"goroutine \") || strings.Contains(body, \"panic:\") {\n\t\t\tt.Fatalf(\"HTTP response leaked internal stack trace\")\n\t\t}\n")
+	case cx.RuleID == "oracle.http.wildcard_cors":
+		buf.WriteString("\t\tfor hk, hvals := range rec.Header() {\n")
+		buf.WriteString("\t\t\tif !strings.EqualFold(hk, \"Access-Control-Allow-Origin\") {\n\t\t\t\tcontinue\n\t\t\t}\n")
+		buf.WriteString("\t\t\tfor _, hv := range hvals {\n")
+		buf.WriteString("\t\t\t\tfor _, part := range strings.Split(hv, \",\") {\n")
+		buf.WriteString("\t\t\t\t\tacao := strings.ToLower(strings.TrimSpace(part))\n")
+		buf.WriteString("\t\t\t\t\tif acao == \"*\" || strings.Contains(acao, \"attacker.example\") || strings.Contains(acao, \"evil.example\") || acao == \"null\" {\n")
+		buf.WriteString("\t\t\t\t\t\tt.Fatalf(\"handler emitted unsafe Access-Control-Allow-Origin %q\", hv)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n")
+	case cx.PayloadClass == mutate.ClassHTTPDCRUnauth || cx.RuleID == "oracle.http.dcr_unauth_accept":
+		buf.WriteString("\t\tif rec.Code >= 200 && rec.Code < 300 {\n\t\t\tt.Fatalf(\"unauthenticated POST /register returned %d instead of 403 Forbidden\", rec.Code)\n\t\t}\n")
+	case cx.PayloadClass == mutate.ClassHTTPDNSRebindingCSRF || cx.RuleID == "oracle.http.dns_rebinding_csrf_accept":
+		buf.WriteString("\t\tfor hk, hvals := range rec.Header() {\n")
+		buf.WriteString("\t\t\tif !strings.EqualFold(hk, \"Access-Control-Allow-Origin\") {\n\t\t\t\tcontinue\n\t\t\t}\n")
+		buf.WriteString("\t\t\tfor _, hv := range hvals {\n")
+		buf.WriteString("\t\t\t\tfor _, part := range strings.Split(hv, \",\") {\n")
+		buf.WriteString("\t\t\t\t\tacao := strings.ToLower(strings.TrimSpace(part))\n")
+		buf.WriteString("\t\t\t\t\tif acao == \"*\" || strings.Contains(acao, \"attacker.example\") || strings.Contains(acao, \"evil.example\") || acao == \"null\" {\n")
+		buf.WriteString("\t\t\t\t\t\tt.Fatalf(\"handler emitted unsafe Access-Control-Allow-Origin %q\", hv)\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t\t}\n")
+		buf.WriteString("\t\tif rec.Code >= 200 && rec.Code < 300 {\n\t\t\tt.Fatalf(\"loopback MCP handler returned %d on DNS-rebinding/CSRF probe instead of 403 Forbidden\", rec.Code)\n\t\t}\n")
 	case cx.PayloadClass == mutate.ClassHTTPAuthStrip || cx.RuleID == "oracle.http.header_acl_bypass":
 		buf.WriteString("\t\tif rec.Code >= 200 && rec.Code < 300 {\n\t\t\tt.Fatalf(\"auth-tagged handler returned %d without valid credentials\", rec.Code)\n\t\t}\n")
 	case cx.PayloadClass == mutate.ClassHTTPPathTraversal || cx.RuleID == "oracle.http.path_traversal_accept":

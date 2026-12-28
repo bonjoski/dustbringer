@@ -48,6 +48,8 @@ const (
 	ClassHTTPDuplicateJSON   = "http_duplicate_json"
 	ClassHTTPOversizedBody   = "http_oversized_body"
 	ClassHTTPXSSEcho         = "http_xss_echo"
+	ClassHTTPDCRUnauth        = "http_dcr_unauth"
+	ClassHTTPDNSRebindingCSRF = "http_dns_rebinding_csrf"
 
 	ClassLLMBranchProbe = "llm_branch_probe"
 )

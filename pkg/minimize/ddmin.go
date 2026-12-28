@@ -684,7 +684,9 @@ func (it *lockstepItem) nextCandidates(opts Options) (muts []mutate.Mutation, wa
 			it.triedFast = true
 			noHdr := cloneHTTPSpec(it.spec)
 			noHdr.Headers = nil
-			candSpecs = append(candSpecs, noHdr)
+			if oracle.IsAdversarialHTTPHeaders(it.rep.Mutation.Class, it.rep.Verdict.RuleID, noHdr.Headers) {
+				candSpecs = append(candSpecs, noHdr)
+			}
 			if len(it.spec.Headers) > 1 {
 				for _, k := range sortedKeys(it.spec.Headers) {
 					without := cloneHTTPSpec(it.spec)
@@ -692,7 +694,9 @@ func (it *lockstepItem) nextCandidates(opts Options) (muts []mutate.Mutation, wa
 					if len(without.Headers) == 0 {
 						without.Headers = nil
 					}
-					candSpecs = append(candSpecs, without)
+					if oracle.IsAdversarialHTTPHeaders(it.rep.Mutation.Class, it.rep.Verdict.RuleID, without.Headers) {
+						candSpecs = append(candSpecs, without)
+					}
 				}
 			}
 		}

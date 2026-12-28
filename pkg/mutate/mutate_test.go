@@ -64,6 +64,8 @@ func TestCorpora_DeterminismAndBounds(t *testing.T) {
 		mutate.ClassHTTPDuplicateJSON:   false,
 		mutate.ClassHTTPOversizedBody:   false,
 		mutate.ClassHTTPXSSEcho:         false,
+		mutate.ClassHTTPDCRUnauth:        false,
+		mutate.ClassHTTPDNSRebindingCSRF: false,
 	}
 	for _, m := range httpCorpus {
 		if _, ok := wantHTTPClasses[m.Class]; ok {

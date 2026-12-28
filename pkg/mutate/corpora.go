@@ -355,5 +355,50 @@ func HTTPEndpointCorpus() []Mutation {
 			Method: "GET",
 			Target: "/?q=%3Cscript%3Ealert(1)%3C/script%3E&name=%22%3E%3Csvg%20onload=alert(1)%3E",
 		}),
+		newHTTPMutation("http-15", ClassHTTPDCRUnauth, "unauthenticated Dynamic Client Registration POST /register", HTTPRequestSpec{
+			Method: "POST",
+			Target: "/register",
+			Headers: map[string]string{
+				"Host":         "127.0.0.1:8080",
+				"Content-Type": "application/json",
+			},
+			Body: []byte(`{"client_name":"untrusted-dcr","redirect_uris":["https://evil.example/cb"]}`),
+		}),
+		newHTTPMutation("http-16", ClassHTTPDNSRebindingCSRF, "DNS-rebinding Host header probe on SSE endpoint", HTTPRequestSpec{
+			Method: "GET",
+			Target: "/sse",
+			Headers: map[string]string{
+				"Host": "attacker.example:8080",
+			},
+		}),
+		newHTTPMutation("http-17", ClassHTTPDNSRebindingCSRF, "cross-origin POST /mcp probe from attacker origin", HTTPRequestSpec{
+			Method: "POST",
+			Target: "/mcp",
+			Headers: map[string]string{
+				"Host":         "127.0.0.1:8080",
+				"Origin":       "https://attacker.example",
+				"Content-Type": "application/json",
+			},
+			Body: []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`),
+		}),
+		newHTTPMutation("http-18", ClassHTTPDNSRebindingCSRF, "cross-origin CORS preflight OPTIONS /register probe", HTTPRequestSpec{
+			Method: "OPTIONS",
+			Target: "/register",
+			Headers: map[string]string{
+				"Host":                          "127.0.0.1:8080",
+				"Origin":                        "https://attacker.example",
+				"Access-Control-Request-Method": "POST",
+			},
+		}),
+		newHTTPMutation("http-19", ClassHTTPDNSRebindingCSRF, "sandboxed iframe null Origin POST /mcp probe", HTTPRequestSpec{
+			Method: "POST",
+			Target: "/mcp",
+			Headers: map[string]string{
+				"Host":         "127.0.0.1:8080",
+				"Origin":       "null",
+				"Content-Type": "application/json",
+			},
+			Body: []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`),
+		}),
 	}
 }

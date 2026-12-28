@@ -45,6 +45,9 @@ func quirkForCounterexample(cx oracle.Counterexample) string {
 	if cx.RuleID == "oracle.http.stack_trace_leak" {
 		return "Go runtime panic/stack-trace diagnostics were written to the HTTP response body; recover panics in middleware and return an opaque 500 error."
 	}
+	if cx.RuleID == "oracle.http.wildcard_cors" {
+		return "HTTP handler emitted wildcard Access-Control-Allow-Origin: * or reflected an untrusted Origin, enabling cross-origin data exfiltration from browser tabs."
+	}
 
 	switch cx.FailureClass {
 	case oracle.FailurePanic:
@@ -115,6 +118,10 @@ func quirkForCounterexample(cx oracle.Counterexample) string {
 		return "handler read request body without http.MaxBytesReader cap."
 	case mutate.ClassHTTPXSSEcho:
 		return "handler echoed unsanitized query/request input in a non-JSON/text response without HTML escaping (html/template) or 400/403 rejection."
+	case mutate.ClassHTTPDCRUnauth:
+		return "MCP/OAuth HTTP handler allowed unauthenticated Dynamic Client Registration (POST /register) instead of failing closed with 403 Forbidden."
+	case mutate.ClassHTTPDNSRebindingCSRF:
+		return "loopback MCP HTTP/SSE handler accepted a forged DNS-rebinding Host header or untrusted Origin without 403 Forbidden rejection."
 	}
 
 	switch cx.Target.Archetype {

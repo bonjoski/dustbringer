@@ -541,3 +541,94 @@ func TestIsAdversarialCandidate_PreventsBenignShrinkage(t *testing.T) {
 		t.Fatalf("panic failure should allow shrinking down to empty input")
 	}
 }
+
+func TestEvaluate_MCPDCRWildcardCORSAndDNSRebindingCSRF(t *testing.T) {
+	mcpHandler := oracle.TargetFunc{
+		PackageName: "mcp",
+		File:        "pkg/mcp/http_sse.go",
+		FuncName:    "ServeHTTP",
+		Surface:     oracle.SurfaceHTTPHandler,
+		Archetype:   oracle.ArchetypeHTTPEndpoint,
+	}
+
+	// 1. Wildcard CORS fails regardless of target name.
+	if v := oracle.Evaluate(oracle.Observation{
+		Target:       oracle.TargetFunc{FuncName: "HandleStatus", Surface: oracle.SurfaceHTTPHandler, Archetype: oracle.ArchetypeHTTPEndpoint},
+		PayloadClass: "http_dns_rebinding_csrf",
+		HTTPStatus:   403,
+		HTTPHeaders:  map[string]string{"Access-Control-Allow-Origin": "*"},
+	}); !v.Broken || v.RuleID != "oracle.http.wildcard_cors" {
+		t.Fatalf("expected wildcard CORS failure, got %+v", v)
+	}
+
+	// 2. Unauthenticated POST /register returning 201 on MCP target fails.
+	if v := oracle.Evaluate(oracle.Observation{
+		Target:       mcpHandler,
+		PayloadClass: "http_dcr_unauth",
+		InputExpr:    `httptest.NewRequest("POST", "/register", nil)`,
+		HTTPStatus:   201,
+	}); !v.Broken || v.RuleID != "oracle.http.dcr_unauth_accept" {
+		t.Fatalf("expected DCR unauth failure, got %+v", v)
+	}
+
+	// 3. DNS-rebinding Host / cross-origin Origin returning 200 on MCP target fails.
+	if v := oracle.Evaluate(oracle.Observation{
+		Target:       mcpHandler,
+		PayloadClass: "http_dns_rebinding_csrf",
+		InputExpr:    `func() *http.Request { req := httptest.NewRequest("POST", "/mcp", nil); req.Header.Set("Origin", "https://attacker.example"); return req }()`,
+		HTTPStatus:   200,
+	}); !v.Broken || v.RuleID != "oracle.http.dns_rebinding_csrf_accept" {
+		t.Fatalf("expected DNS-rebinding CSRF failure, got %+v", v)
+	}
+
+	// 3b. Unauthenticated POST /register requires /register path in InputExpr.
+	if v := oracle.Evaluate(oracle.Observation{
+		Target:       mcpHandler,
+		PayloadClass: "http_dcr_unauth",
+		InputExpr:    `httptest.NewRequest("POST", "/", nil)`,
+		HTTPStatus:   200,
+	}); v.Broken {
+		t.Fatalf("expected DCR check with shrunk / path not to false-positive, got %+v", v)
+	}
+	if v := oracle.Evaluate(oracle.Observation{
+		Target:       mcpHandler,
+		PayloadClass: "http_dcr_unauth",
+		InputExpr:    `httptest.NewRequest("POST", "/register", nil)`,
+		HTTPStatus:   201,
+	}); !v.Broken || v.RuleID != "oracle.http.dcr_unauth_accept" {
+		t.Fatalf("expected DCR failure on /register, got %+v", v)
+	}
+
+	// 3c. Comma-joined wildcard CORS and null origin reflection fail; public signup & mcp health handlers do NOT false-positive.
+	for _, hdr := range []string{"http://127.0.0.1:3000, *", "null"} {
+		if v := oracle.Evaluate(oracle.Observation{
+			Target:       oracle.TargetFunc{FuncName: "HandleStatus", Surface: oracle.SurfaceHTTPHandler, Archetype: oracle.ArchetypeHTTPEndpoint},
+			PayloadClass: "http_dns_rebinding_csrf",
+			HTTPStatus:   403,
+			HTTPHeaders:  map[string]string{"Access-Control-Allow-Origin": hdr},
+		}); !v.Broken || v.RuleID != "oracle.http.wildcard_cors" {
+			t.Fatalf("expected unsafe CORS failure for %q, got %+v", hdr, v)
+		}
+	}
+
+	signupHandler := oracle.TargetFunc{FuncName: "HandleUserRegister", File: "pkg/users/signup.go", PackageName: "users", Surface: oracle.SurfaceHTTPHandler, Archetype: oracle.ArchetypeHTTPEndpoint}
+	if oracle.IsDCRTaggedTarget(signupHandler) || oracle.IsMCPOrLoopbackHTTPTarget(signupHandler) {
+		t.Fatalf("public user signup handler should not be tagged as MCP/DCR")
+	}
+	mcpHealthHandler := oracle.TargetFunc{FuncName: "HandleHealth", File: "pkg/mcp/health.go", PackageName: "mcp", PackageDir: "pkg/mcp", Surface: oracle.SurfaceHTTPHandler, Archetype: oracle.ArchetypeHTTPEndpoint}
+	if oracle.IsDCRTaggedTarget(mcpHealthHandler) || oracle.IsMCPOrLoopbackHTTPTarget(mcpHealthHandler) {
+		t.Fatalf("public HandleHealth inside pkg/mcp should not be tagged as MCP/DCR")
+	}
+
+	// 4. Hardened MCP handler returning 403 without unsafe CORS passes cleanly.
+	for _, cls := range []string{"http_dcr_unauth", "http_dns_rebinding_csrf"} {
+		if v := oracle.Evaluate(oracle.Observation{
+			Target:       mcpHandler,
+			PayloadClass: cls,
+			HTTPStatus:   403,
+			HTTPHeaders:  map[string]string{"X-Content-Type-Options": "nosniff"},
+		}); v.Broken {
+			t.Fatalf("expected hardened %s 403 to pass, got %+v", cls, v)
+		}
+	}
+}
