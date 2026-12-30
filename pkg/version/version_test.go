@@ -16,4 +16,8 @@ func TestVersionMatchesFile(t *testing.T) {
 	if Version != want {
 		t.Fatalf("pkg/version.Version = %q, want %q (from VERSION file)", Version, want)
 	}
+	info := Info()
+	if info.Name != "dustbringer" || info.Version != want {
+		t.Fatalf("Info() = %+v, want Name=dustbringer Version=%q", info, want)
+	}
 }

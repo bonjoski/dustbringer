@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/dustbringer/pkg/oracle"
+	"github.com/bonjoski/kit/safehttp"
 )
 
 const (
@@ -178,8 +178,9 @@ func ValidateAndPinLoopbackURL(rawURL string) (*PinnedLoopbackEndpoint, error) {
 	}, nil
 }
 
-// NewPinnedLoopbackHTTPClient builds an HTTP client that disables proxies, blocks all HTTP redirects,
-// bypasses DNS by dialing pinned.PinnedAddr directly, and verifies the target IP at socket Control time.
+// NewPinnedLoopbackHTTPClient builds an HTTP client via bonjoski/kit/safehttp that disables proxies,
+// blocks all HTTP redirects with ErrRedirectBlocked, bypasses DNS by dialing pinned.PinnedAddr directly,
+// and enforces strict 127.0.0.1/::1 checks at socket Control time.
 func NewPinnedLoopbackHTTPClient(pinned *PinnedLoopbackEndpoint, timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = DefaultOllamaTimeout
@@ -187,6 +188,9 @@ func NewPinnedLoopbackHTTPClient(pinned *PinnedLoopbackEndpoint, timeout time.Du
 	dialer := &net.Dialer{
 		Timeout: 5 * time.Second,
 		Control: func(network, address string, c syscall.RawConn) error {
+			if err := safehttp.LoopbackControl(network, address, c); err != nil {
+				return fmt.Errorf("%w: %w", ErrNonLoopbackURL, err)
+			}
 			h, _, err := net.SplitHostPort(address)
 			if err != nil {
 				return fmt.Errorf("%w: invalid dial target %q", ErrNonLoopbackURL, address)
@@ -364,13 +368,13 @@ func callLoopbackChatAPI(
 			return "", fmt.Errorf("loopback Ollama request failed: %w", err)
 		}
 
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, MaxOllamaResponseBytes+1))
+		body, readErr := safehttp.ReadBounded(resp.Body, MaxOllamaResponseBytes)
 		_ = resp.Body.Close()
 		if readErr != nil {
+			if errors.Is(readErr, safehttp.ErrBodyTooLarge) {
+				return "", fmt.Errorf("ollama response exceeded %d byte cap", MaxOllamaResponseBytes)
+			}
 			return "", fmt.Errorf("failed reading Ollama response: %w", readErr)
-		}
-		if len(body) > MaxOllamaResponseBytes {
-			return "", fmt.Errorf("ollama response exceeded %d byte cap", MaxOllamaResponseBytes)
 		}
 
 		if resp.StatusCode == http.StatusNotFound && idx < len(paths)-1 {

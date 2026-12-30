@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bonjoski/kit/ux"
+
 	"github.com/bonjoski/dustbringer/pkg/epvp"
 	"github.com/bonjoski/dustbringer/pkg/explain"
 	"github.com/bonjoski/dustbringer/pkg/minimize"
@@ -41,10 +43,13 @@ type FixForwardError struct {
 }
 
 func (e *FixForwardError) Error() string {
-	if e.Hint != "" {
-		return fmt.Sprintf("[%s] %s (hint: %s)", e.Code, e.Message, e.Hint)
+	code := ux.SanitizeSingleLine(e.Code)
+	msg := ux.SanitizeSingleLine(e.Message)
+	hint := ux.SanitizeSingleLine(e.Hint)
+	if hint != "" {
+		return fmt.Sprintf("[%s] %s (hint: %s)", code, msg, hint)
 	}
-	return fmt.Sprintf("[%s] %s", e.Code, e.Message)
+	return fmt.Sprintf("[%s] %s", code, msg)
 }
 
 func main() {

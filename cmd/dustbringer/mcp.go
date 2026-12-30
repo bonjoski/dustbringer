@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,28 +12,10 @@ import (
 	"github.com/bonjoski/dustbringer/pkg/epvp"
 	"github.com/bonjoski/dustbringer/pkg/mutate"
 	"github.com/bonjoski/dustbringer/pkg/version"
+	"github.com/bonjoski/kit/mcpstdio"
 )
 
 const maxMCPRequestLineBytes = 4 << 20 // 4 MiB
-
-type jsonRPCRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
-type jsonRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Result  any             `json:"result,omitempty"`
-	Error   *jsonRPCError   `json:"error,omitempty"`
-}
-
-type jsonRPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
 
 type mcpToolCallParams struct {
 	Name      string          `json:"name"`
@@ -85,69 +66,57 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 		return err
 	}
 
-	scanner := bufio.NewScanner(stdin)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxMCPRequestLineBytes)
-	enc := json.NewEncoder(stdout)
+	transport, err := mcpstdio.NewTransport(mcpstdio.Config{
+		Stdin:              stdin,
+		Stdout:             stdout,
+		MaxLineBytes:       maxMCPRequestLineBytes,
+		CloseStdinOnCancel: true,
+	})
+	if err != nil {
+		return err
+	}
 
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	return transport.Serve(ctx, func(callCtx context.Context, req *mcpstdio.Request) (any, error) {
+		// Suppress id-less notifications before dispatch so tools/call notifications cannot trigger side effects.
+		if req.IsNotification() {
+			return nil, nil
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+		// Reject JSON-RPC id:null and notifications carrying an id rather than emitting malformed envelopes.
+		if strings.TrimSpace(string(req.ID)) == "null" {
+			return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidRequest, Message: "request id must not be null"}
 		}
-		var req jsonRPCRequest
-		if err := json.Unmarshal([]byte(line), &req); err != nil {
-			_ = enc.Encode(jsonRPCResponse{
-				JSONRPC: "2.0",
-				Error:   &jsonRPCError{Code: -32700, Message: "parse error"},
-			})
-			continue
+		if req.Method == "notifications/initialized" {
+			return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidRequest, Message: "notification must not include an id"}
 		}
-		if req.Method == "notifications/initialized" || len(req.ID) == 0 || string(req.ID) == "null" {
-			continue
-		}
-		resp := dispatchMCPRequest(ctx, req, ev, canonDefaultRepo, *stateDir, *unsafeNoSandbox, maxMemoryMB, gauntletBudget)
-		if err := enc.Encode(resp); err != nil {
-			return err
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("read MCP stdio: %w", err)
-	}
-	return nil
+		return dispatchMCPRequest(callCtx, req, ev, canonDefaultRepo, *stateDir, *unsafeNoSandbox, maxMemoryMB, gauntletBudget)
+	})
 }
 
 func dispatchMCPRequest(
 	ctx context.Context,
-	req jsonRPCRequest,
+	req *mcpstdio.Request,
 	ev *mutate.HostMutationEvaluator,
 	defaultRepo, stateDir string,
 	defaultUnsafe bool,
 	maxMemoryMB int,
 	gauntletBudget time.Duration,
-) jsonRPCResponse {
-	resp := jsonRPCResponse{JSONRPC: "2.0", ID: req.ID}
-
+) (any, error) {
 	switch req.Method {
 	case "initialize":
-		resp.Result = map[string]any{
+		return map[string]any{
 			"protocolVersion": "2024-11-05",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo": map[string]any{
 				"name":    "dustbringer",
 				"version": version.Version,
 			},
-		}
-		return resp
+		}, nil
 
 	case "ping":
-		resp.Result = map[string]any{}
-		return resp
+		return map[string]any{}, nil
 
 	case "tools/list":
-		resp.Result = map[string]any{
+		return map[string]any{
 			"tools": []map[string]any{
 				{
 					"name":        mutate.MutationPrepareTool,
@@ -168,27 +137,25 @@ func dispatchMCPRequest(
 						"type":     "object",
 						"required": []string{"eval_token", "candidates_json"},
 						"properties": map[string]any{
-							"eval_token":        map[string]any{"type": "string"},
-							"candidates_json":   map[string]any{"type": "string"},
-							"repo":              map[string]any{"type": "string"},
-							"diff":              map[string]any{"type": "string"},
-							"targets_from_json": map[string]any{"type": "string"},
-							"emit_tests":        map[string]any{"type": "boolean"},
-							"emit_coppermind":   map[string]any{"type": "boolean"},
+							"eval_token":         map[string]any{"type": "string"},
+							"candidates_json":    map[string]any{"type": "string"},
+							"repo":               map[string]any{"type": "string"},
+							"diff":               map[string]any{"type": "string"},
+							"targets_from_json":  map[string]any{"type": "string"},
+							"emit_tests":         map[string]any{"type": "boolean"},
+							"emit_coppermind":    map[string]any{"type": "boolean"},
 							"coppermind_project": map[string]any{"type": "string"},
 							"coppermind_scope":   map[string]any{"type": "string"},
 						},
 					},
 				},
 			},
-		}
-		return resp
+		}, nil
 
 	case "tools/call":
 		var params mcpToolCallParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {
-			resp.Error = &jsonRPCError{Code: -32602, Message: "invalid tools/call params"}
-			return resp
+			return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidParams, Message: "invalid tools/call params"}
 		}
 		switch params.Name {
 		case mutate.MutationPrepareTool:
@@ -199,14 +166,12 @@ func dispatchMCPRequest(
 			}
 			if len(params.Arguments) > 0 {
 				if err := json.Unmarshal(params.Arguments, &args); err != nil {
-					resp.Error = &jsonRPCError{Code: -32602, Message: "invalid prepare arguments"}
-					return resp
+					return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidParams, Message: "invalid prepare arguments"}
 				}
 			}
 			repoPath, err := resolveConfinedMCPRepo(defaultRepo, args.Repo)
 			if err != nil {
-				resp.Result = mcpErrorResult(err)
-				return resp
+				return mcpErrorResult(err), nil
 			}
 			bundle, err := executePrepare(ctx, checkConfig{
 				Repo:            repoPath,
@@ -216,11 +181,9 @@ func dispatchMCPRequest(
 				Evaluator:       ev,
 			}, strings.NewReader(""))
 			if err != nil {
-				resp.Result = mcpErrorResult(err)
-				return resp
+				return mcpErrorResult(err), nil
 			}
-			resp.Result = mcpJSONResult(bundle)
-			return resp
+			return mcpJSONResult(bundle), nil
 
 		case mutate.MutationSubmitTool:
 			var args struct {
@@ -235,13 +198,11 @@ func dispatchMCPRequest(
 				CoppermindScope   string `json:"coppermind_scope"`
 			}
 			if err := json.Unmarshal(params.Arguments, &args); err != nil {
-				resp.Error = &jsonRPCError{Code: -32602, Message: "invalid submit arguments"}
-				return resp
+				return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidParams, Message: "invalid submit arguments"}
 			}
 			repoPath, err := resolveConfinedMCPRepo(defaultRepo, args.Repo)
 			if err != nil {
-				resp.Result = mcpErrorResult(err)
-				return resp
+				return mcpErrorResult(err), nil
 			}
 			receipt, err := executeCheck(ctx, checkConfig{
 				Repo:              repoPath,
@@ -260,20 +221,16 @@ func dispatchMCPRequest(
 				Evaluator:         ev,
 			}, strings.NewReader(""))
 			if err != nil {
-				resp.Result = mcpErrorResult(err)
-				return resp
+				return mcpErrorResult(err), nil
 			}
-			resp.Result = mcpJSONResult(receipt)
-			return resp
+			return mcpJSONResult(receipt), nil
 
 		default:
-			resp.Error = &jsonRPCError{Code: -32601, Message: fmt.Sprintf("unknown tool %q", params.Name)}
-			return resp
+			return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeMethodNotFound, Message: fmt.Sprintf("unknown tool %q", params.Name)}
 		}
 
 	default:
-		resp.Error = &jsonRPCError{Code: -32601, Message: fmt.Sprintf("method %q not found", req.Method)}
-		return resp
+		return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeMethodNotFound, Message: fmt.Sprintf("method %q not found", req.Method)}
 	}
 }
 

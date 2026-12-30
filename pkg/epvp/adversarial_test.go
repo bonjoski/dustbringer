@@ -309,3 +309,39 @@ func FuzzValidateBytes(f *testing.F) {
 		}
 	})
 }
+
+func TestEPVP_KitHardenedInvariants(t *testing.T) {
+	secretKey := "SECRET_POLICY_KEY_9983"
+	resp := ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"dustbringer","policy":{"require_sandbox":true,"loopback_only":true,"` + secretKey + `":true}}`))
+	if resp.Valid || len(resp.Errors) == 0 {
+		t.Fatalf("expected invalid response for unknown key, got %+v", resp)
+	}
+	if resp.Errors[0].Field != "<unknown>" || strings.Contains(resp.Errors[0].Message, secretKey) {
+		t.Fatalf("unknown key not redacted properly: %+v", resp.Errors[0])
+	}
+
+	resp = ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"dustbringer","policy":{"require_sandbox":true,"loopback_only":true,"blocked_target_cidrs":["10.0.0.0/8\u200b"]}}`))
+	if resp.Valid {
+		t.Fatalf("expected Unicode Cf character to be rejected")
+	}
+
+	resp = ValidateReader(strings.NewReader(`{"protocol_version":"1.0","tool":"dustbringer","policy":{"require_sandbox":true,"REQUIRE_SANDBOX":false,"loopback_only":true}}`))
+	if resp.Valid {
+		t.Fatalf("expected case-folded duplicate key to be rejected")
+	}
+}
+
+func TestValidate_CIDRErrorCap(t *testing.T) {
+	items := make([]string, 256)
+	for i := range items {
+		items[i] = `"999.999.999.999/32"`
+	}
+	payload := `{"protocol_version":"1.0","tool":"dustbringer","policy":{"require_sandbox":true,"loopback_only":true,"blocked_target_cidrs":[` + strings.Join(items, ",") + `]}}`
+	resp := ValidateReader(strings.NewReader(payload))
+	if resp.Valid {
+		t.Fatal("expected invalid response")
+	}
+	if len(resp.Errors) > 64 {
+		t.Fatalf("expected error count capped at 64, got %d", len(resp.Errors))
+	}
+}

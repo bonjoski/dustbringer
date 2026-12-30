@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bonjoski/dustbringer/pkg/mutate"
 	"github.com/bonjoski/dustbringer/pkg/oracle"
@@ -381,6 +384,53 @@ func TestCLI_CheckEmitCoppermindAndMCPStdio(t *testing.T) {
 	}
 	if receipt.LLMProvider != "mcp" || receipt.BypassesFound != 1 || len(receipt.CoppermindMemories) != 2 {
 		t.Fatalf("unexpected MCP submit receipt: %+v", receipt)
+	}
+}
+
+func TestCLI_MCPStdio_NotificationsNullIDAndCancel(t *testing.T) {
+	dir := initBranchGuardTestRepo(t)
+	in := strings.Join([]string{
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"dustbringer_mutate_prepare","arguments":{"repo":` + mustJSON(t, dir) + `,"diff":"HEAD"}}}`,
+		`{"jsonrpc":"2.0","id":null,"method":"initialize","params":{}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"notifications/initialized"}`,
+	}, "\n") + "\n"
+
+	var out, errBuf bytes.Buffer
+	if code := runWithIO(t.Context(), []string{"mcp", "--repo", dir}, strings.NewReader(in), &out, &errBuf); code != exitOK {
+		t.Fatalf("mcp exit=%d stderr=%s", code, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 error responses (id-less notification suppressed), got %d:\n%s", len(lines), out.String())
+	}
+	for i, line := range lines {
+		var resp struct {
+			Error *struct {
+				Code int `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			t.Fatalf("line %d invalid JSON: %v", i, err)
+		}
+		if resp.Error == nil || resp.Error.Code != -32600 {
+			t.Fatalf("line %d expected -32600 invalid request error, got %s", i, line)
+		}
+	}
+
+	// Verify context cancellation unblocks an io.PipeReader cleanly via CloseStdinOnCancel.
+	pr, pw := io.Pipe()
+	defer func() { _ = pw.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan int, 1)
+	go func() {
+		var cancelOut, cancelErr bytes.Buffer
+		done <- runWithIO(ctx, []string{"mcp", "--repo", dir}, pr, &cancelOut, &cancelErr)
+	}()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("mcp server did not exit promptly on context cancellation")
 	}
 }
 
