@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bonjoski/dustbringer/pkg/explain"
-	"github.com/bonjoski/dustbringer/pkg/mutate"
-	"github.com/bonjoski/dustbringer/pkg/oracle"
-	"github.com/bonjoski/dustbringer/pkg/sandbox"
-	"github.com/bonjoski/dustbringer/pkg/target"
+	"github.com/bonjoski/dustbringer/internal/explain"
+	"github.com/bonjoski/dustbringer/internal/mutate"
+	"github.com/bonjoski/dustbringer/internal/oracle"
+	"github.com/bonjoski/dustbringer/internal/sandbox"
+	"github.com/bonjoski/dustbringer/internal/target"
 	"github.com/bonjoski/dustbringer/pkg/version"
 )
 

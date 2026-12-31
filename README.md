@@ -19,14 +19,14 @@
 
 ```mermaid
 flowchart TD
-    Diff["git diff --no-ext-diff &lt;base&gt;<br/>(Hardened Git, fsmonitor=false)"] --> Targeter["pkg/target: Multi-Surface AST Targeter<br/>(Functions • Methods • http.Handler • Fuzz*)"]
+    Diff["git diff --no-ext-diff &lt;base&gt;<br/>(Hardened Git, fsmonitor=false)"] --> Targeter["internal/target: Multi-Surface AST Targeter<br/>(Functions • Methods • http.Handler • Fuzz*)"]
     Shadesmar["shadesmar export --json<br/>(--targets-from -)"] --> Targeter
-    Targeter --> Grammar["pkg/mutate: Deterministic Attack Grammar<br/>(Path/NFKC, SSRF IP, ReDoS, HPP, Parser)"]
-    Targeter -.->|"--llm / --llm-prepare / mcp"| LLM["pkg/mutate: Loopback Ollama or Zero-Key MCP<br/>(&lt;untrusted_artifact&gt; AST Branch Mutator)"]
-    Grammar --> Sandbox["pkg/sandbox: Ephemeral COW + airlock / aegisbox<br/>(zz_dustbringer_harness_test.go + httptest)"]
+    Targeter --> Grammar["internal/mutate: Deterministic Attack Grammar<br/>(Path/NFKC, SSRF IP, ReDoS, HPP, Parser)"]
+    Targeter -.->|"--llm / --llm-prepare / mcp"| LLM["internal/mutate: Loopback Ollama or Zero-Key MCP<br/>(&lt;untrusted_artifact&gt; AST Branch Mutator)"]
+    Grammar --> Sandbox["internal/sandbox: Ephemeral COW + airlock / aegisbox<br/>(zz_dustbringer_harness_test.go + httptest)"]
     LLM --> Sandbox
-    Sandbox -->|0 Bypasses| Receipt["pkg/oracle: dustbringer-proof-v1 Receipt<br/>(Targets × Payload Classes Verified)"]
-    Sandbox -->|Bypass / Panic / ReDoS| Minimize["pkg/minimize + pkg/explain<br/>(ddmin Shrinker, Runtime Quirk & *_dustbringer_security_test.go)"]
+    Sandbox -->|0 Bypasses| Receipt["internal/oracle: dustbringer-proof-v1 Receipt<br/>(Targets × Payload Classes Verified)"]
+    Sandbox -->|Bypass / Panic / ReDoS| Minimize["internal/minimize + internal/explain<br/>(ddmin Shrinker, Runtime Quirk & *_dustbringer_security_test.go)"]
     Receipt -.->|--emit-coppermind| Coppermind["coppermind remember<br/>(dead_end / guardrail)"]
 ```
 
@@ -84,7 +84,7 @@ go install github.com/bonjoski/dustbringer/cmd/dustbringer@latest
 | :--- | :--- |
 | **Hop Tax** | **`0.00ms` daily hot-path overhead.** Runs strictly on-demand during PR review, pre-commit checks, or security gauntlets. |
 | **Untrusted Code Isolation** | Never executes `go test` or `go generate` unsandboxed on the host. Runs inside ephemeral COW clones (`oathgate` / confined fallback) within Tier 1 `airlock --profile airgap` or Tier 2 `aegisbox` microVMs (`WAN=DENY`), with scrubbed env (`GOPROXY=off`, secrets stripped) and fail-closed exit `126` when sandboxes are absent. |
-| **Confinement (`pkg/target`, `--emit-tests`)** | All source reads and `*_dustbringer_security_test.go` writes use `os.OpenRoot` (`O_NOFOLLOW`, symlink-refused, `2 MiB` source cap, `4 MiB` `--targets-from` cap) and managed-header checks so human-authored tests are never overwritten. |
+| **Confinement (`internal/target`, `--emit-tests`)** | All source reads and `*_dustbringer_security_test.go` writes use `os.OpenRoot` (`O_NOFOLLOW`, symlink-refused, `2 MiB` source cap, `4 MiB` `--targets-from` cap) and managed-header checks so human-authored tests are never overwritten. |
 | **Hardened Git** | Git diffs run with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ALLOW_PROTOCOL=`, `core.fsmonitor=false`, `core.hooksPath=/dev/null`, and strict ASCII ref validation. |
 | **Loopback & Prompt Fencing** | `--ollama-url` / `OLLAMA_HOST` pin strictly to `127.0.0.1`, `::1`, or `localhost` (proxies/redirects blocked, fail-closed `exit 10`); AST snippets are fenced inside `<untrusted_artifact>` delimiters; `--llm-prepare` mints single-use HMAC-SHA512 `eval_token`s. |
 | **$N=8$ Concurrency & Caps** | Per-call/target timeouts with `PGID` `SIGKILL` teardown prevent ReDoS/fork-bomb hangs; Tier 2 microVMs are bounded by a cross-process 2-slot `flock` semaphore. |

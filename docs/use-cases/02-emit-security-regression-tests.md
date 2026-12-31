@@ -18,8 +18,8 @@ dustbringer check --repo . --diff main --emit-tests --json
 ```
 
 When one or more counterexamples are discovered inside the isolated `airlock` or `aegisbox` sandbox:
-1. **Delta-Debugging Minimization (`pkg/minimize`):** Shrinks multi-byte payloads, query strings, or JSON bodies to the smallest failing input (`minimized_steps` recorded in the `dustbringer-proof-v1` receipt).
-2. **Runtime Quirk Explanation (`pkg/explain`):** Annotates each counterexample with a deterministic `runtime_why` diagnosis (for example, `filepath.Clean` running before percent-decoding, un-unmapped `::ffff:127.0.0.1` IPv6 addresses, Go `^...$` newline anchors, or `encoding/json` duplicate-key last-wins).
+1. **Delta-Debugging Minimization (`internal/minimize`):** Shrinks multi-byte payloads, query strings, or JSON bodies to the smallest failing input (`minimized_steps` recorded in the `dustbringer-proof-v1` receipt).
+2. **Runtime Quirk Explanation (`internal/explain`):** Annotates each counterexample with a deterministic `runtime_why` diagnosis (for example, `filepath.Clean` running before percent-decoding, un-unmapped `::ffff:127.0.0.1` IPv6 addresses, Go `^...$` newline anchors, or `encoding/json` duplicate-key last-wins).
 3. **Fail-Closed Regression Test Synthesis:** Writes `<source_base>_dustbringer_security_test.go` in each affected Go package containing focused regression tests for standalone functions, struct methods (using zero-value or `New<Type>()` constructors), and `http.Handler` endpoints (using `net/http/httptest`).
 
 ### 2. Verify Red → Green Remediation
