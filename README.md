@@ -76,6 +76,7 @@ go install github.com/bonjoski/dustbringer/cmd/dustbringer@latest
    ```bash
    dustbringer check --repo . --diff main --llm --llm-model gemma4 --json
    # Or zero-API-key host evaluation via --llm-prepare / --llm-submit or STDIO `dustbringer mcp`
+   # (`dustbringer mcp` accepts `--log-format=json|text` and `--log-level=debug|info|warn|error`, emitted strictly to stderr)
    ```
 
 ## Security & Operational Guarantees

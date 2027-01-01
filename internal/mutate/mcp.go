@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/dustbringer/internal/oracle"
+	"github.com/bonjoski/kit/redact"
 )
 
 const (
@@ -102,7 +103,7 @@ type mutationReplayShard struct {
 // and verifies single-use HMAC-SHA512 eval_tokens for zero-API-key MCP prepare/submit.
 type HostMutationEvaluator struct {
 	stateDir     string
-	signingKey   []byte
+	signingKey   redact.Secret[[]byte]
 	ttl          time.Duration
 	nowFn        func() time.Time
 	persistMu    sync.Mutex
@@ -133,7 +134,7 @@ func NewHostMutationEvaluator(stateDir string) (*HostMutationEvaluator, error) {
 
 	ev := &HostMutationEvaluator{
 		stateDir:   cleanState,
-		signingKey: key,
+		signingKey: redact.NewSecret(key),
 		ttl:        DefaultMutationTokenTTL,
 		nowFn:      time.Now,
 	}
@@ -268,7 +269,7 @@ func (e *HostMutationEvaluator) signToken(claims MutationTokenClaims) (string, e
 		return "", err
 	}
 	encoded := base64.RawURLEncoding.EncodeToString(payload)
-	mac := hmac.New(sha512.New, e.signingKey)
+	mac := hmac.New(sha512.New, e.signingKey.Reveal())
 	mac.Write([]byte(mutationTokenPrefix + "." + encoded))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	return mutationTokenPrefix + "." + encoded + "." + sig, nil
@@ -279,7 +280,7 @@ func (e *HostMutationEvaluator) verifyAndRedeemToken(token string, targets []ora
 	if len(parts) != 3 || parts[0] != mutationTokenPrefix {
 		return nil, ErrMutationTokenInvalid
 	}
-	mac := hmac.New(sha512.New, e.signingKey)
+	mac := hmac.New(sha512.New, e.signingKey.Reveal())
 	mac.Write([]byte(parts[0] + "." + parts[1]))
 	expectedSig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 	if !hmac.Equal([]byte(parts[2]), []byte(expectedSig)) {

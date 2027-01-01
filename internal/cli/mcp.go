@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/bonjoski/dustbringer/internal/epvp"
 	"github.com/bonjoski/dustbringer/internal/mutate"
 	"github.com/bonjoski/dustbringer/pkg/version"
+	"github.com/bonjoski/kit/logging"
 	"github.com/bonjoski/kit/mcpstdio"
 )
 
@@ -41,9 +44,17 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 	defaultRepo := fs.String("repo", ".", "default repository root path")
 	stateDir := fs.String("state-dir", "", "optional state directory for persistent eval_token replay ledger")
 	unsafeNoSandbox := fs.Bool("unsafe-no-sandbox", false, "allow unsandboxed local test execution on trusted repos")
+	logFormat := fs.String("log-format", "json", "structured log format on stderr (json|text)")
+	logLevel := fs.String("log-level", "info", "structured log level (debug|info|warn|error)")
 	if helpShown, err := parseFlags(fs, args, stdout); err != nil || helpShown {
 		return err
 	}
+
+	logger, err := newMCPLogger(*logFormat, *logLevel)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
 
 	var maxMemoryMB int
 	var gauntletBudget time.Duration
@@ -66,6 +77,8 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 		return err
 	}
 
+	logger.InfoContext(ctx, "starting dustbringer stdio mcp server", slog.String("repo", canonDefaultRepo))
+
 	transport, err := mcpstdio.NewTransport(mcpstdio.Config{
 		Stdin:              stdin,
 		Stdout:             stdout,
@@ -79,17 +92,65 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout io.Write
 	return transport.Serve(ctx, func(callCtx context.Context, req *mcpstdio.Request) (any, error) {
 		// Suppress id-less notifications before dispatch so tools/call notifications cannot trigger side effects.
 		if req.IsNotification() {
+			logger.DebugContext(callCtx, "ignoring mcp notification", slog.String("method", req.Method))
 			return nil, nil
 		}
 		// Reject JSON-RPC id:null and notifications carrying an id rather than emitting malformed envelopes.
 		if strings.TrimSpace(string(req.ID)) == "null" {
+			logger.WarnContext(callCtx, "rejected mcp request with null id", slog.String("method", req.Method))
 			return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidRequest, Message: "request id must not be null"}
 		}
 		if req.Method == "notifications/initialized" {
+			logger.WarnContext(callCtx, "rejected notification carrying id", slog.String("method", req.Method))
 			return nil, &mcpstdio.RPCError{Code: mcpstdio.CodeInvalidRequest, Message: "notification must not include an id"}
 		}
+		logger.DebugContext(callCtx, "dispatching mcp request", slog.String("method", req.Method))
 		return dispatchMCPRequest(callCtx, req, ev, canonDefaultRepo, *stateDir, *unsafeNoSandbox, maxMemoryMB, gauntletBudget)
 	})
+}
+
+func newMCPLogger(rawFormat, rawLevel string) (*slog.Logger, error) {
+	format := strings.ToLower(strings.TrimSpace(rawFormat))
+	if format != "json" && format != "text" {
+		return nil, &FixForwardError{
+			Code:     "ERR_INVALID_FLAGS",
+			Message:  fmt.Sprintf("invalid --log-format %q (allowed: json, text)", rawFormat),
+			Hint:     "pass --log-format=json or --log-format=text",
+			ExitCode: exitUsage,
+		}
+	}
+	lvl, err := parseSlogLevel(rawLevel)
+	if err != nil {
+		return nil, err
+	}
+	if format == "json" {
+		return logging.NewStdioMCPLogger(lvl), nil
+	}
+	return logging.NewLogger(logging.Config{
+		Format: "text",
+		Level:  lvl,
+		Writer: os.Stderr,
+	}), nil
+}
+
+func parseSlogLevel(raw string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, nil
+	case "info":
+		return slog.LevelInfo, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, &FixForwardError{
+			Code:     "ERR_INVALID_FLAGS",
+			Message:  fmt.Sprintf("invalid --log-level %q (allowed: debug, info, warn, error)", raw),
+			Hint:     "pass --log-level=debug|info|warn|error",
+			ExitCode: exitUsage,
+		}
+	}
 }
 
 func dispatchMCPRequest(
