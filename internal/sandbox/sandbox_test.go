@@ -109,6 +109,7 @@ func TestAcquireVMSlot_N8ConcurrencyAndCancellation(t *testing.T) {
 					break
 				}
 			}
+			// Hold real OS flock across flockPollInterval to force concurrent slot contention.
 			time.Sleep(30 * time.Millisecond)
 			active.Add(-1)
 			if err := slot.Release(); err != nil {

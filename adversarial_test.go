@@ -416,6 +416,7 @@ import "time"
 
 func CheckAuthPattern(tok string) bool {
 	if tok == "aaaaaaaaaaaaaaaaaaaaaaaa!" {
+		// Real subprocess wall-clock delay required so sandbox oracle measures FailureReDoS above threshold.
 		time.Sleep(80 * time.Millisecond)
 	}
 	return false
@@ -464,13 +465,11 @@ func CheckAuthPattern(tok string) bool {
 		}
 		src := `package hang
 
-import "time"
-
 func ParseFrame(raw []byte) error {
 	// Spawn an unjoined goroutine attempting to stall indefinitely.
 	ch := make(chan struct{})
 	go func() {
-		time.Sleep(10 * time.Second)
+		<-make(chan struct{})
 		close(ch)
 	}()
 	<-ch
@@ -546,6 +545,7 @@ func TestAdversarial_N8FlockContention(t *testing.T) {
 					break
 				}
 			}
+			// Hold real OS flock across flockPollInterval to force N=8 contention.
 			time.Sleep(25 * time.Millisecond)
 			active.Add(-1)
 			completed.Add(1)
