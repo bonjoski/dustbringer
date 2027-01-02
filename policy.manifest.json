@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "dustbringer",
   "display_name": "Dustbringer Counterfactual Security Fuzzer",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Local counterfactual security fuzzer and regression test synthesizer running inside ephemeral COW sandboxes (airlock/aegisbox).",
   "category": "isolation_runtime",
   "documentation_url": "https://github.com/bonjoski/dustbringer/blob/main/README.md",

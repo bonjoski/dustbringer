@@ -4,7 +4,7 @@ import "github.com/bonjoski/kit/buildinfo"
 
 // Version is the canonical semantic version of dustbringer.
 // Overridden at build time via -ldflags "-X github.com/bonjoski/dustbringer/pkg/version.Version=..."
-var Version = "0.1.1"
+var Version = "0.2.0"
 
 // Commit and Date are optionally overridden via -ldflags at release time.
 var (
